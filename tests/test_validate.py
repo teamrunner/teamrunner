@@ -138,6 +138,10 @@ def test_a_task_file_indented_with_a_tab(tmp_path):
         read_task_file(task)
     task.write_text("inputs:\n  topic:\tx\t\n", encoding="utf-8")
     assert read_task_file(task) == {"topic": "x"}
+    for value in ("!!binary aGVsbG8=", ".inf"):  # NC3, review 2026-12-04
+        task.write_text(f"inputs:\n  topic: {value}\n", encoding="utf-8")
+        with pytest.raises(InputError, match="is not text or a plain number"):
+            read_task_file(task)
 
 
 def test_every_llm_worker_needs_a_model(tmp_path):
@@ -230,6 +234,9 @@ def test_a_toolkeeper_passes(tmp_path):
     (("calls_per_turn: 2", "calls_per_turn: 0"), "`tools.web_search_brave.calls_per_turn` should be"),
     (("kind: toolkeeper", "kind: toolkeeper\nmodel: openai/gpt-5"), "a toolkeeper has no `model:`"),
     (("kind: toolkeeper", "kind: gate"), "`kind: gate` is now `kind: toolkeeper`"),
+    (("web_search_brave:", "5:"), "the tool under `tools:` is named by a number"),  # TB18, review 2026-12-04
+    (("web_search_brave:", "null:"), "the tool under `tools:` is named by a number"),
+    (("web_search_brave:", "2024-01-01:"), "the tool under `tools:` is named by a number"),
 ])
 def test_toolkeeper_mistakes(tmp_path, change, message):
     report = validate(debate(tmp_path, **{"web.md": WEB.replace(*change)}))
@@ -244,6 +251,14 @@ def test_inputs(tmp_path):
     warnings = {p.message for p in report.problems.warnings}
     assert "no prompt uses the input `topik`" in warnings
     assert "the input `topic` has no default, so every run must give it" in warnings
+
+
+def test_a_default_that_is_not_text_or_a_plain_number_is_refused(tmp_path):
+    """NC3 (review 2026-12-04): `!!binary` reached the prompt as b'…' and `.inf` wrote Infinity."""
+    for value in ("!!binary aGVsbG8=", ".inf", "[1, .nan]"):
+        report = validate(debate(tmp_path / str(len(value)), **{
+            "team.yaml": f"message_goes_to: topic\ndefault_inputs:\n  topic: {value}\n"}))
+        assert any(m == "the default for `topic` is not text or a plain number" for _, _, m in messages(report)), value
 
 
 def test_later_files_and_both_coordinators(tmp_path):
@@ -297,16 +312,174 @@ def test_more_kinds_of_key_in_more_kinds_of_file_are_refused(tmp_path, name, key
     assert any("API key" in p.message for p in report.problems.errors), report.problems.errors
 
 
-def test_links_outside_are_flagged(tmp_path):
+# --- links out of the package (D183) ---------------------------------------------
+
+def link(path: Path, target: Path, folder: bool = False) -> None:
+    try:
+        path.symlink_to(target, target_is_directory=folder)
+    except OSError:
+        pytest.skip("this system does not let the test make a link")
+
+
+def kept(path: Path):
+    """A file's bytes and mode, to show it was left exactly as it was."""
+    import stat
+    return path.read_bytes(), stat.S_IMODE(path.stat().st_mode)
+
+
+def victim(tmp_path: Path) -> Path:
+    path = tmp_path / "victim" / ".zshrc"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("export PATH=$HOME/bin:$PATH\n", encoding="utf-8")
+    path.chmod(0o640)
+    return path
+
+
+def workspace(tmp_path: Path, monkeypatch) -> Path:
+    ws = tmp_path / "ws"
+    (ws / "teams").mkdir(parents=True, exist_ok=True)
+    (ws / "shared").mkdir(exist_ok=True)
+    monkeypatch.setenv("TEAMRUNNER_WORKSPACE", str(ws))
+    return ws
+
+
+def test_a_link_planted_at_the_old_temporary_name_is_never_written_through(tmp_path):
+    """The id writer once wrote `.<name>.<pid>.new` with open("w"), following a link left there.
+    The file it leads to is inside the package: a hidden link out is refused before any write
+    (review 2026-12-04, TS2)."""
+    team = debate(tmp_path / "debate")
+    target = victim(team)
+    before = kept(target)
+    for name in ("team.yaml", "for.md", "against.md", "judge.md"):
+        link(team / f".{name}.{os.getpid()}.new", target)
+    report = validate(team, write_ids=True)
+    assert len(report.ids_added) == 4
+    assert kept(target) == before
+    assert "id: " in (team / "for.md").read_text(encoding="utf-8")
+
+
+def test_a_member_linked_out_of_the_package_stops_validate_and_nothing_is_written(tmp_path):
     shared = tmp_path / "shared"
     shared.mkdir()
-    (shared / "against.md").write_text(DEBATER, encoding="utf-8")
+    (shared / "against.md").write_text(DEBATER + "sk-ant-" + "a" * 30 + "\n", encoding="utf-8")
+    before = kept(shared / "against.md")
     team = debate(tmp_path / "debate", **{"against.md": None})
-    (team / "against.md").symlink_to(shared / "against.md")
-    report = validate(team)
-    assert report.ok
-    [w] = report.problems.warnings
-    assert "outside the package" in w.message
+    link(team / "against.md", shared / "against.md")
+    report = validate(team, write_ids=True)
+    assert not report.ok and report.ids_added == []
+    [error] = [p for p in report.problems.errors if p.file.name == "against.md"]
+    assert str((shared / "against.md").resolve()) in error.message and "--follow-links" in error.fix
+    assert "teamrunner gather" in error.fix
+    assert not any("API key" in p.message for p in report.problems)  # nothing was read through it
+    assert kept(shared / "against.md") == before
+    assert "id:" not in (team / "for.md").read_text(encoding="utf-8")  # no id written anywhere
+
+
+def test_with_follow_links_a_shared_file_in_the_workspace_is_read_but_never_written(tmp_path, monkeypatch):
+    from teamrunner.links import Follow
+    ws = workspace(tmp_path, monkeypatch)
+    (ws / "shared" / "against.md").write_text(DEBATER, encoding="utf-8")
+    (ws / "shared" / "team.yaml").write_text('name: debate\ndefault_inputs:\n  topic: "Cars"\n', encoding="utf-8")
+    shared = [ws / "shared" / "against.md", ws / "shared" / "team.yaml"]
+    before = [kept(p) for p in shared]
+    team = debate(ws / "teams" / "debate", **{"against.md": None, "team.yaml": None})
+    link(team / "against.md", shared[0])
+    link(team / "team.yaml", shared[1])
+    report = validate(team, write_ids=True, follow=Follow())
+    assert report.ok, report.problems.errors
+    assert [p.name for p, _ in report.ids_added] == ["for.md", "judge.md"]
+    assert [kept(p) for p in shared] == before
+    assert sorted(link.name for link, _ in report.links_followed) == ["against.md", "team.yaml"]
+    warnings = {p.file.name: p.message for p in report.problems.warnings}
+    assert "followed because of --follow-links" in warnings["against.md"]
+    assert "no id while shared" in warnings["against.md"] and "gather" in warnings["against.md"]
+    assert not any("could not write an id" in p.message for p in report.problems)
+
+
+@pytest.mark.parametrize("where", ["outside", "runs", "env"])
+def test_follow_links_never_follows_a_link_out_of_the_workspace_into_runs_or_to_env(tmp_path, monkeypatch, where):
+    from teamrunner.links import Follow
+    ws = workspace(tmp_path, monkeypatch)
+    target = {"outside": tmp_path / "elsewhere" / "against.md",
+              "runs": ws / "teams" / "other" / "runs" / "2026-12-03_x" / "against.md",
+              "env": ws / "shared" / ".env"}[where]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(DEBATER, encoding="utf-8")
+    before = kept(target)
+    team = debate(ws / "teams" / "debate", **{"against.md": None})
+    link(team / "against.md", target)
+    report = validate(team, write_ids=True, follow=Follow())
+    assert not report.ok and report.ids_added == [] and report.links_followed == []
+    [error] = [p for p in report.problems.errors if p.file.name == "against.md"]
+    assert "not followed, even with --follow-links" in error.message
+    assert kept(target) == before
+
+
+@pytest.mark.parametrize("at", ["none", "home", "above home"])
+def test_follow_links_refuses_with_no_workspace_or_one_at_or_above_home(tmp_path, monkeypatch, at):
+    from teamrunner.links import Follow
+    home = tmp_path / "home"
+    (home / "shared").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Path.home() on Windows
+    if at != "none":
+        monkeypatch.setenv("TEAMRUNNER_WORKSPACE", str(home if at == "home" else tmp_path))
+    (home / "shared" / "against.md").write_text(DEBATER, encoding="utf-8")
+    team = debate(home / "debate", **{"against.md": None})
+    link(team / "against.md", home / "shared" / "against.md")
+    report = validate(team, write_ids=True, follow=Follow())
+    assert not report.ok and report.links_followed == []
+    [error] = [p for p in report.problems.errors if p.file.name == "against.md"]
+    assert "teamrunner ui <folder> --remember" in error.fix
+
+
+def test_a_link_inside_the_package_works_and_gets_its_id_in_the_real_file(tmp_path):
+    team = debate(tmp_path / "debate", **{"against.md": None, "lib/against.md": DEBATER})
+    link(team / "against.md", team / "lib" / "against.md")
+    report = validate(team, write_ids=True)
+    assert report.ok, report.problems.errors
+    assert (team / "against.md").is_symlink()
+    assert "id: " in (team / "lib" / "against.md").read_text(encoding="utf-8")
+    assert report.problems.warnings == []
+
+
+def test_a_subteam_run_on_its_own_counts_a_link_to_its_sibling_as_inside(tmp_path):
+    top = make_team(tmp_path / "top", {"team.yaml": "name: top\n", "a/team.yaml": "name: a\ndefault_inputs:\n  topic: x\n",
+                                        "b/team.yaml": "name: b\n", "b/x.md": DEBATER})
+    link(top / "a" / "x.md", top / "b" / "x.md")
+    report = validate(top / "a", write_ids=True)
+    assert not any("outside the package" in p.message for p in report.problems), report.problems
+    assert "id: " in (top / "b" / "x.md").read_text(encoding="utf-8")
+    assert "id: " in (top / "a" / "team.yaml").read_text(encoding="utf-8")
+
+
+def test_a_subteam_that_is_itself_a_link_out_of_the_package_counts_as_shared(tmp_path):
+    top = debate(tmp_path / "top")
+    elsewhere = debate(tmp_path / "elsewhere" / "sub")
+    before = kept(elsewhere / "team.yaml")
+    link(top / "sub", elsewhere, folder=True)
+    report = validate(top / "sub", write_ids=True)
+    assert not report.ok and report.ids_added == []
+    assert any(p.file == top.resolve() / "sub" and "does not follow" in p.message for p in report.problems.errors)
+    assert kept(elsewhere / "team.yaml") == before
+
+
+def test_the_cli_says_what_to_do_and_follow_links_carries_on(tmp_path, monkeypatch, capsys):
+    ws = workspace(tmp_path, monkeypatch)
+    (ws / "shared" / "against.md").write_text(DEBATER, encoding="utf-8")
+    team = debate(ws / "teams" / "debate", **{"against.md": None})
+    link(team / "against.md", ws / "shared" / "against.md")
+    assert main(["validate", str(team), "--offline"]) == 1
+    printed = capsys.readouterr().out
+    assert "teamrunner gather" in printed and "--follow-links" in printed
+    assert str((ws / "shared" / "against.md").resolve()) in printed
+    assert main(["validate", str(team), "--offline", "--follow-links"]) == 0
+    assert "followed because of --follow-links" in capsys.readouterr().out
+
+
+def test_a_private_key_header_is_found_by_the_key_scan(tmp_path):
+    report = validate(debate(tmp_path, **{"notes.md": "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n"}))
+    assert any("private key" in p.message for p in report.problems.errors)
 
 
 def test_cli_exit_codes(tmp_path, capsys):
@@ -602,8 +775,122 @@ def test_an_id_is_written_so_that_the_file_is_never_seen_half_made(tmp_path):
     path.write_text("name: t\n", encoding="utf-8")
     os.chmod(path, 0o640)
     before = path.stat().st_ino
-    ulid = write_team_id(path)
+    ulid = write_team_id(path, within=path.parent)
     assert f"id: {ulid}" in path.read_text(encoding="utf-8") and path.stat().st_ino != before
     assert sorted(p.name for p in tmp_path.iterdir()) == ["team.yaml"]  # nothing left beside it
     if os.name != "nt":
         assert path.stat().st_mode & 0o777 == 0o640
+
+
+def test_a_hidden_link_out_of_the_package_is_listed(tmp_path):
+    """A `.gitignore` leading to ~/.ssh passed with no word, and an experiment copied what it
+    leads to (review 2026-12-04, TS2)."""
+    team = debate(tmp_path / "debate")
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    link(team / ".gitignore", secret, folder=True)
+    report = validate(team, write_ids=True)
+    assert not report.ok and report.ids_added == []
+    assert any(str(secret.resolve()) in p.message for p in report.problems.errors)
+
+
+def test_a_refused_team_yaml_link_is_not_read(tmp_path):
+    """Its name, unknown keys and YAML errors once showed on screen (review 2026-12-04, TS10)."""
+    team = debate(tmp_path / "debate")
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("name: from_outside\nsecret_key_here: 1\n", encoding="utf-8")
+    (team / "team.yaml").unlink()
+    link(team / "team.yaml", outside)
+    report = validate(team)
+    assert not report.ok
+    assert not any("secret_key_here" in p.message or "from_outside" in p.message for p in report.problems)
+
+
+def test_a_refused_team_yaml_link_in_another_case_is_not_read(tmp_path):
+    """On a disk that ignores case, `team.yaml` opened the link listed as `Team.yaml` (PS5)."""
+    team = debate(tmp_path / "debate")
+    if not (team / "TEAM.YAML").exists():
+        pytest.skip("this disk tells names apart by case")
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("name: from_outside\nsecret_key_here: 1\n", encoding="utf-8")
+    (team / "team.yaml").unlink()
+    link(team / "Team.yaml", outside)
+    report = validate(team)
+    assert not report.ok
+    assert not any("secret_key_here" in p.message or "from_outside" in p.message for p in report.problems)
+
+
+def test_a_link_out_inside_a_hidden_folder_is_found(tmp_path):
+    """`helpers -> .cache` with `.cache/01_notes.md -> <private file>` passed clean, and a
+    `mailbox: .mail` holding a link out was read (review 2026-12-04, TS5)."""
+    team = debate(tmp_path / "debate")
+    private = tmp_path / "private.md"
+    private.write_text("---\nmodel: x\n---\nsecret\n", encoding="utf-8")
+    (team / ".cache").mkdir()
+    link(team / ".cache" / "01_notes.md", private)
+    link(team / "helpers", team / ".cache", folder=True)
+    report = validate(team)
+    assert not report.ok
+    assert any(str(private.resolve()) in p.message for p in report.problems.errors)
+
+
+def test_a_link_out_behind_runs_or_git_is_found_and_not_copied(tmp_path):
+    """`data -> runs/x` with `runs/x/s.txt -> <private file>` (and the same in `.git`) passed
+    clean, and `new --from` copied the private file in (review of the fixes, PS1)."""
+    from teamrunner.new import NewError, copy_from
+    team = debate(tmp_path / "debate")
+    private = tmp_path / "private.txt"
+    private.write_text("SECRET", encoding="utf-8")
+    for folder, name in (("runs", "data"), (".git", "data2")):
+        (team / folder / "x").mkdir(parents=True)
+        link(team / folder / "x" / "s.txt", private)
+        link(team / name, team / folder / "x", folder=True)
+    report = validate(team)
+    assert not report.ok
+    assert sum(str(private.resolve()) in p.message for p in report.problems.errors) >= 2
+    with pytest.raises(NewError):
+        copy_from(team, tmp_path / "copy")
+    assert not (tmp_path / "copy").exists()
+
+
+def test_a_hidden_tool_folder_with_links_out_does_not_stop_a_team(tmp_path):
+    """A `.venv` holds links out by nature; walking every hidden folder failed every such team
+    (review of the fixes, PB1). Nothing reads it, so nothing is said."""
+    team = debate(tmp_path / "debate")
+    outside = tmp_path / "python3"
+    outside.write_text("", encoding="utf-8")
+    (team / ".venv" / "bin").mkdir(parents=True)
+    link(team / ".venv" / "bin" / "python", outside)
+    assert validate(team).ok
+
+
+def test_the_mailbox_and_the_sandbox_read_nothing_through_a_link_out(tmp_path):
+    """`mailbox:` and `paths:` reach a folder without any link to it (review TS5, PS1)."""
+    from types import SimpleNamespace
+    from teamrunner.builtin_tools import Refused, find_email
+    from teamrunner.sandbox import SandboxError, _gather
+    netrc = tmp_path / "netrc"
+    netrc.write_text("machine x password p\n", encoding="utf-8")
+    team = tmp_path / "team"
+    (team / "mail").mkdir(parents=True)
+    (team / "mail" / "m002.eml").write_text("From: a@example.org\n\nhello\n", encoding="utf-8")
+    link(team / "mail" / "m001.eml", netrc)
+    ctx = SimpleNamespace(package_top=team)
+    assert find_email("m002", {"mailbox": "mail"}, ctx)[0] == "m002"
+    with pytest.raises(Refused, match="leads out of the mailbox"):
+        find_email("m001", {"mailbox": "mail"}, ctx)
+    with pytest.raises(SandboxError, match="leads out of"):
+        _gather(team / "mail", "/data", {}, [10**8])
+
+
+def test_the_advice_check_stops_at_the_first_file_gather_would_refuse(tmp_path):
+    """A link to the home folder was walked whole on every check, only to choose the advice (PB4)."""
+    from teamrunner.gather import refusal
+    big = tmp_path / "big"
+    for i in range(50):
+        (big / f"d{i}").mkdir(parents=True)
+        (big / f"d{i}" / "photo.jpg").write_bytes(b"")
+    link_path = tmp_path / "data"
+    whole = refusal(link_path, big)
+    first = refusal(link_path, big, first=True)
+    assert whole.count("photo.jpg") == 50 and first.count("photo.jpg") == 1

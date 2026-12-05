@@ -228,6 +228,18 @@ def test_a_model_with_no_price_cannot_start_under_a_ceiling(exp, home):
     assert not (exp / "runs").exists()
 
 
+def test_a_mistake_in_settings_yaml_is_said_and_stops_a_real_run(exp, home, capsys):
+    """TB16 (review 2026-12-04): a tab anywhere in settings.yaml dropped the price overrides
+    with no word, and the estimate and the ceiling used list prices."""
+    (home / "settings.yaml").write_text("price_overrides:\n  models:\n\t  openai/gpt-5: {input: 1.0}\n",
+                                         encoding="utf-8")
+    assert main(["experiment", str(exp), "--plan"]) == 0
+    shown = capsys.readouterr().out
+    assert "settings.yaml" in shown and "a real run will not start until this is fixed" in shown
+    code, out = go(exp, model=Paid())
+    assert code == 1 and "Nothing was started" in out and not (exp / "runs").exists()
+
+
 def test_runs_lists_an_experiment_by_condition(exp, capsys):
     go(exp, rehearse=True)
     assert main(["runs", str(exp)]) == 0
@@ -790,3 +802,87 @@ def test_one_variant_file_can_stand_in_for_two_members(exp, tmp_path):
     led = exp / "conditions" / "led"
     review = tmp_path / "review"
     assert _id_of(led / "alice.md") == _id_of(review / "alice.md") != _id_of(led / "bob.md") == _id_of(review / "bob.md")
+
+
+# --- links out of the package (D183) ---------------------------------------------
+
+def test_an_experiment_never_writes_through_a_link_planted_at_the_old_temporary_name(exp):
+    import os
+    from test_validate import kept, link, victim
+    target = victim(exp.parent / "review")  # inside: a hidden link out is refused first (TS2)
+    before = kept(target)
+    for name in ("team.yaml", "alice.md", "bob.md"):
+        link(exp.parent / "review" / f".{name}.{os.getpid()}.new", target)
+    code, text = go(exp, rehearse=True)
+    assert code == 0, text
+    assert kept(target) == before
+    assert "id: " in (exp.parent / "review" / "bob.md").read_text(encoding="utf-8")
+
+
+def test_an_experiment_stops_on_a_link_out_of_its_team_unless_followed(exp, monkeypatch):
+    from teamrunner.links import Follow, following
+    from test_validate import kept, link
+    monkeypatch.setenv("TEAMRUNNER_WORKSPACE", str(exp.parent))
+    shared = exp.parent / "shared" / "bob.md"
+    shared.parent.mkdir()
+    (exp.parent / "review" / "bob.md").rename(shared)
+    before = kept(shared)
+    link(exp.parent / "review" / "bob.md", shared)
+    code, text = go(exp, rehearse=True)
+    assert code == 1 and "does not follow a link out of the package" in text
+    assert not (exp / "conditions" / "led").exists() and not (exp / "runs").exists()
+    with following(Follow()):
+        code, text = go(exp, rehearse=True)
+    assert code == 0, text
+    assert "followed because of --follow-links" in text
+    assert kept(shared) == before
+    # each run's record lists the link (TB19), and the shared member, which has no id, is
+    # not given a new one in every run's copy (TB11)
+    import json
+    found = [json.loads(p.read_text(encoding="utf-8")) for p in (exp / "runs").glob("*/record.json")]
+    assert found and all(r.get("links_followed") == [{"link": "bob.md", "leads_to": str(shared.resolve())}]
+                         for r in found)
+    assert "id: " not in shared.read_text(encoding="utf-8")
+    assert all("id: " not in p.read_text(encoding="utf-8") for p in (exp / "runs").glob("*/resolved/bob.md"))
+
+
+def test_an_experiment_never_writes_through_links_left_at_its_lock_or_log_names(exp):
+    from test_validate import kept, link, victim
+    target = victim(exp.parent)
+    before = kept(target)
+    link(exp / ".session.lock", target)
+    (exp / "runs").mkdir()
+    link(exp / "runs" / "study.jsonl", target)
+    go(exp, rehearse=True)
+    assert kept(target) == before
+
+
+def test_export_never_writes_through_a_link(exp, capsys):
+    """A sent experiment shipped `results/turns.csv -> ~/.zshrc`; `--export results/` replaced
+    the file with a CSV (review 2026-12-04, TS1). Now the link is replaced, not followed, and
+    a destination that is itself a link is refused."""
+    from teamrunner.cli import main
+    from test_validate import kept, link, victim
+    target = victim(exp.parent)
+    before = kept(target)
+    results = exp / "results"
+    results.mkdir()
+    link(results / "turns.csv", target)
+    assert main(["experiment", str(exp), "--export", str(results)]) == 0
+    assert kept(target) == before and not (results / "turns.csv").is_symlink()
+    link(exp / "elsewhere", target.parent, folder=True)
+    capsys.readouterr()
+    assert main(["experiment", str(exp), "--export", str(exp / "elsewhere")]) == 1
+    assert "is a link" in capsys.readouterr().out and not (target.parent / "runs.csv").exists()
+
+
+def test_a_link_at_the_session_lock_stops_a_paid_session(exp):
+    """Read as "lock held", a link at `.session.lock` let two sessions run and pay at once
+    (review 2026-12-04, TB13)."""
+    from test_validate import kept, link, victim
+    target = victim(exp.parent)
+    before = kept(target)
+    link(exp / ".session.lock", target)
+    code, out = go(exp, model=Paid())
+    assert code == 1 and "is a link" in out and not (exp / "runs").exists()
+    assert kept(target) == before

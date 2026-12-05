@@ -14,7 +14,7 @@ from teamrunner.run import Options, run_team
 
 from test_engine import FACT_CHECKED
 from test_turns import NAMED, FakeModel, fits
-from test_validate import debate
+from test_validate import debate, kept, link, victim, workspace
 
 OPENAI = {"openai": lambda key, settings: {"gpt-5", "gpt-5-mini"}}
 
@@ -352,17 +352,52 @@ def test_tool_use_keeps_gemma_final_outputs_validated(monkeypatch, name, with_to
     assert messages == [{"role": "user", "content": "Read the paper with the library."}]
 
 
-def test_run_warns_about_links_outside_every_time(tmp_path):
-    shared = tmp_path / "shared"
-    shared.mkdir()
-    (shared / "against.md").write_text(NAMED["against.md"], encoding="utf-8")
-    team = debate(tmp_path / "debate", **{**TEAM, "against.md": None})
-    (team / "against.md").symlink_to(shared / "against.md")
-    outcome, _, printed = go(team, VERDICT)
+def test_a_link_out_of_the_package_stops_the_run_unless_followed_into_the_workspace(tmp_path, monkeypatch):
+    """D183 (1), (2), (8): not followed without --follow-links; with it, followed into the
+    workspace, warned about every time, listed in record.json, and never written."""
+    from teamrunner.links import Follow, following
+    ws = workspace(tmp_path, monkeypatch)
+    shared = ws / "shared" / "against.md"
+    shared.write_text(NAMED["against.md"], encoding="utf-8")  # no id: it stays without one
+    before = kept(shared)
+    team = debate(ws / "teams" / "debate", **{**TEAM, "against.md": None})
+    link(team / "against.md", shared)
+    outcome, model, _ = go(team, VERDICT)
+    assert outcome.status == "could_not_start" and model.calls == []
+    assert not (team / "runs").exists()
+    with following(Follow()):
+        outcome, _, printed = go(team, VERDICT)
     assert outcome.status == "completed"
-    assert "! against.md  this is a link to" in printed and "outside the package" in printed
-    _, events, _ = read_run(outcome.folder)
-    assert any(e["event"] == "warning" and "outside the package" in e["message"] for e in events)
+    assert "! against.md  this is a link to" in printed and "followed because of --follow-links" in printed
+    record, events, _ = read_run(outcome.folder)
+    assert record["links_followed"] == [{"link": "against.md", "leads_to": str(shared.resolve())}]
+    assert any(e["event"] == "warning" and "--follow-links" in e["message"] for e in events)
+    assert kept(shared) == before
+
+
+def test_a_rehearsal_never_writes_through_a_link_planted_at_the_old_temporary_name(tmp_path):
+    team = debate(tmp_path / "debate", **TEAM)
+    target = victim(team)  # inside: a hidden link out is refused first (review 2026-12-04, TS2)
+    before = kept(target)
+    for name in ("team.yaml", "for.md", "against.md", "judge.md"):
+        link(team / f".{name}.{os.getpid()}.new", target)
+    outcome, _, _ = go(team, options=Options(rehearse=True, seed=1))
+    assert outcome.status == "completed"
+    assert kept(target) == before
+    assert "id: " in (team / "judge.md").read_text(encoding="utf-8")
+
+
+def test_a_package_runs_folder_linked_out_is_never_written_into(tmp_path, monkeypatch):
+    from teamrunner.links import Follow, following
+    ws = workspace(tmp_path, monkeypatch)
+    (ws / "shared" / "runs").mkdir()
+    team = debate(ws / "teams" / "debate", **TEAM)
+    link(team / "runs", ws / "shared" / "runs", folder=True)
+    with following(Follow()):
+        outcome, _, _ = go(team, VERDICT)
+    assert outcome.status == "could_not_start"
+    assert any("runs/" in p.message for p in outcome.report.problems.errors)
+    assert not any((ws / "shared" / "runs").iterdir())
 
 
 def test_validate_checks_keys_and_models_without_a_run(tmp_path, monkeypatch, capsys):
@@ -873,7 +908,7 @@ def test_a_run_s_ceiling_counts_its_tool_calls(tmp_path):
 
 def test_an_unknown_price_says_how_to_add_it(tmp_path, capsys):
     """A model with no list price: before the run, and under `runs` where its cost shows `$?`,
-    the person is told the cost is unknown and how to add the price to prices.yaml."""
+    the person is told the cost is unknown and how to add the price to settings.yaml."""
     from teamrunner.cli import main
     team = debate(tmp_path / "debate", **TEAM)
     for path in [*team.glob("*.md"), team / "team.yaml"]:
@@ -888,8 +923,8 @@ def test_an_unknown_price_says_how_to_add_it(tmp_path, capsys):
     outcome, _, printed = go(team, VERDICT, model=fake, listers={"openai": lambda key, settings: {"gpt-zz"}})
     assert outcome.status == "completed"
     said = "openai/gpt-zz has no list price, so its cost shows as unknown ($?)"
-    assert printed.count(said) == 2 and "prices.yaml" in printed  # before the run, and at its end
-    assert "`models: {openai/gpt-zz: {input: …, output: …}}`" in printed
+    assert printed.count(said) == 2 and "settings.yaml" in printed  # before the run, and at its end (D182)
+    assert "`price_overrides: {models: {openai/gpt-zz: {input: …, output: …}}}`" in printed
     capsys.readouterr()
     assert main(["runs", str(team)]) == 0
     listed = capsys.readouterr().out
@@ -1004,6 +1039,93 @@ def test_gather_changes_nothing_when_a_link_leads_nowhere(tmp_path, capsys):
     assert main(["gather", str(team), "--yes"]) == 1
     assert "leads to something that is not there" in capsys.readouterr().err
     assert (team / "a_notes.txt").is_symlink()  # the good link was not half-replaced
+
+
+def _at_a_terminal(monkeypatch, answers):
+    """gather asks at a terminal; `answers` are what is typed, one per question."""
+    import builtins
+    import sys
+    replies = iter(answers)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(builtins, "input", lambda prompt="": next(replies))
+
+
+def test_gather_never_writes_through_a_link_planted_at_its_old_temporary_name(tmp_path, capsys):
+    from teamrunner.cli import main
+    target = victim(tmp_path)
+    before = kept(target)
+    shared = tmp_path / "shared" / "against.md"
+    shared.parent.mkdir()
+    shared.write_text(NAMED["against.md"], encoding="utf-8")
+    team = debate(tmp_path / "t", **{**TEAM, "against.md": None})
+    link(team / "against.md", shared)
+    link(team / "against.md.gathering", target)
+    assert main(["gather", str(team), "--yes"]) == 1  # the planted link itself is not a team file
+    assert kept(target) == before
+    assert (team / "against.md.gathering").is_symlink()
+    assert not (team / "against.md").is_symlink()
+    assert (team / "against.md").read_text(encoding="utf-8") == NAMED["against.md"]
+    printed = capsys.readouterr().out
+    assert str(shared.resolve()) in printed and "outside your teamrunner workspace" in printed
+
+
+def test_gather_asks_for_each_link_and_enter_means_no(tmp_path, monkeypatch, capsys):
+    from teamrunner.cli import main
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    for name in ("against.md", "for.md"):
+        (shared / name).write_text(NAMED[name], encoding="utf-8")
+    team = debate(tmp_path / "t", **{**TEAM, "against.md": None, "for.md": None})
+    link(team / "against.md", shared / "against.md")
+    link(team / "for.md", shared / "for.md")
+    _at_a_terminal(monkeypatch, ["", "y"])  # against.md: Enter; for.md: y
+    assert main(["gather", str(team)]) == 1  # one link is left
+    assert (team / "against.md").is_symlink()
+    assert not (team / "for.md").is_symlink()
+    assert "left as a link" in capsys.readouterr().out
+
+
+def test_gather_brings_in_only_team_files(tmp_path, capsys):
+    """D183 (11): a .sh, a file with no ending, a dotfile and a .yml are refused without a
+    question; a folder with one .py in it is refused whole."""
+    from teamrunner.cli import main
+    shared = tmp_path / "shared"
+    (shared / "tools").mkdir(parents=True)
+    (shared / "tools" / "a.md").write_text("notes\n", encoding="utf-8")
+    (shared / "tools" / "run.py").write_text("print(1)\n", encoding="utf-8")
+    for name in ("setup.sh", "id_rsa", ".bashrc", "x.yml"):
+        (shared / name).write_text("x\n", encoding="utf-8")
+    team = debate(tmp_path / "t", **TEAM)
+    for name in ("setup.sh", "id_rsa", ".bashrc", "x.yml"):
+        link(team / name, shared / name)
+    link(team / "notes.md", shared / "id_rsa")  # named as a team file, but what it leads to is not one
+    link(team / "tools", shared / "tools", folder=True)
+    assert main(["gather", str(team), "--yes"]) == 1
+    for name in ("setup.sh", "id_rsa", ".bashrc", "x.yml", "notes.md", "tools"):
+        assert (team / name).is_symlink(), name
+    printed = capsys.readouterr().out
+    assert printed.count("it is not a team file") == 5
+    assert "not team files (.md or .yaml), so none of it is copied: run.py" in printed
+
+
+def test_gather_brings_in_a_folder_of_team_files_and_reports_a_key_in_it(tmp_path, monkeypatch, capsys):
+    from teamrunner.cli import main
+    ws = workspace(tmp_path, monkeypatch)
+    lib = ws / "shared" / "lib"
+    lib.mkdir()
+    (lib / "a.md").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n", encoding="utf-8")
+    (lib / "b.yaml").write_text("x: 1\n", encoding="utf-8")
+    (lib / ".gitignore").write_text("runs/\n", encoding="utf-8")
+    team = debate(ws / "teams" / "t", **TEAM)
+    link(team / "lib", lib, folder=True)
+    assert main(["gather", str(team), "--yes"]) == 0
+    assert (team / "lib").is_dir() and not (team / "lib").is_symlink()
+    assert sorted(p.name for p in (team / "lib").iterdir()) == [".gitignore", "a.md", "b.yaml"]
+    printed = capsys.readouterr().out
+    assert "outside your teamrunner workspace" not in printed
+    assert f"{Path('t', 'lib', 'a.md')}:1 looks like it holds a key" in printed  # backslashes on Windows
+    assert not [p for p in team.iterdir() if p.name.endswith(".gathering")]
 
 
 def test_a_workspace_folder_kept_in_the_key_file_is_not_hidden_as_a_key(tmp_path, monkeypatch):

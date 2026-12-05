@@ -56,8 +56,15 @@ def _cell(value):
 
 
 class Table:
+    """One CSV, written to a new file with a random name beside it and moved into place when
+    closed: a link a sent experiment left at `turns.csv` is replaced, never written through
+    (review 2026-12-04, TS1)."""
     def __init__(self, path: Path, columns: list[str]):
-        self.stream = path.open("w", encoding="utf-8", newline="")
+        import os
+        import tempfile
+        handle, self.temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".new")
+        self.path = path
+        self.stream = os.fdopen(handle, "w", encoding="utf-8", newline="")
         self.writer = csv.writer(self.stream)  # RFC 4180: quotes when needed, CRLF between rows
         self.columns = columns
         self.writer.writerow(columns)
@@ -68,42 +75,71 @@ class Table:
         self.rows += 1
 
     def close(self) -> None:
+        import os
         self.stream.close()
+        os.replace(self.temporary, self.path)
+
+    def discard(self) -> None:
+        """Nothing kept: the temporary file is removed and the CSV left as it was (review of the fixes)."""
+        import os
+        self.stream.close()
+        try:
+            os.unlink(self.temporary)
+        except OSError:
+            pass
 
 
 FACTOR = "factor_"
 
 
+class ExportRefused(Exception):
+    pass
+
+
 def export(exp, runs: list[tuple[Path, dict]], counting: set[str], dest: Path) -> dict[str, int]:
     """Write the five tables for `runs` into `dest`. `counting`: the run_ids that count.
     Returns each table's number of rows."""
+    if Path(dest).is_symlink():
+        raise ExportRefused(f"{dest} is a link, and the export writes only into a real folder")
     dest.mkdir(parents=True, exist_ok=True)
     factors = list(exp.factors or {})
     # Each factor's column is `factor_<name>`, so no factor can take a built-in column's name (D157).
-    tables = {
-        "runs": Table(dest / "runs.csv", [
+    columns = {
+        "runs": [
             "run_id", "condition", *(FACTOR + f for f in factors), "replicate", "round", "seed", "status", "stopped_by", "counts",
             "replaced_by", "continued_from", "study_hash", "started_at", "duration_s", "turns", "cost_usd",
-            "cost_reused_usd", "cost_charged_usd", "tokens_in", "tokens_out", "folder"]),
-        "turns": Table(dest / "turns.csv", [
+            "cost_reused_usd", "cost_charged_usd", "tokens_in", "tokens_out", "folder"],
+        "turns": [
             "run_id", "turn", "member", "stage", "component_id", "version_hash", "model_asked", "model_answered",
-            "tokens_in", "tokens_out", "cost_usd", "cost_charged_usd", "duration_s", "reused", "content"]),
-        "outputs": Table(dest / "outputs.csv", ["run_id", "turn", "member", "stage", "field", "value"]),
-        "metrics": Table(dest / "metrics.csv", [
-            "run_id", "metric", "report", "value", "n_evaluations", "spread", "evaluator_hash"]),
-        "evaluations": Table(dest / "evaluations.csv", [
+            "tokens_in", "tokens_out", "cost_usd", "cost_charged_usd", "duration_s", "reused", "content"],
+        "outputs": ["run_id", "turn", "member", "stage", "field", "value"],
+        "metrics": ["run_id", "metric", "report", "value", "n_evaluations", "spread", "evaluator_hash"],
+        "evaluations": [
             "run_id", "metric", "evaluator_hash", "evaluation", "field", "value", "model_answered",
-            "cost_usd", "cost_charged_usd"]),
+            "cost_usd", "cost_charged_usd"],
     }
+    tables: dict[str, Table] = {}
     try:
+        for name, names in columns.items():  # each added as it is made, so a failure discards those made
+            tables[name] = Table(dest / f"{name}.csv", names)
         for folder, record in runs:
             events = list(read_events(folder))
             _run(tables["runs"], exp, folder, record, factors, counting)
             _turns(tables["turns"], tables["outputs"], record, events)
             _metrics(tables["metrics"], tables["evaluations"], exp, folder, record, events)
-    finally:
+    except BaseException:
         for t in tables.values():
+            t.discard()  # no temporary files left behind, and no half-written tables (review of the fixes)
+        raise
+    failed = None
+    for t in tables.values():
+        try:
             t.close()
+        except OSError as e:  # a CSV open in Excel on Windows cannot be replaced
+            t.discard()
+            failed = failed or e
+    if failed:
+        raise failed
     return {name: t.rows for name, t in tables.items()}
 
 

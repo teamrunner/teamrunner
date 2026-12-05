@@ -118,10 +118,53 @@ function updateLiveStatus(state) {
   byId("stop-run").textContent = state.state === "stopping" ? "Stopping…" : "Stop run";
   byId("browse-finished").hidden = !state.done || !state.folder;
   byId("live-command").textContent = state.command;
+  showApproval(state);
   const problems = state.check?.problems || [];
   byId("live-check").hidden = !problems.length;
   byId("live-check").textContent = problems.map(p => `${p.what} · ${p.who.join(", ")}: ${p.wrong}\n${p.fix}`).join("\n\n");
 }
+// A connection's server asks the person to approve one call (D181). Only a click answers it:
+// Escape does not close the dialog, and the run waits until the person chooses.
+let shownApproval = null; const answeredApprovals = new Set();
+function showApproval(state) {
+  const dialog = byId("approval-dialog"), asked = !state.done && state.approval;
+  if (!asked) { shownApproval = null; if (dialog.open) dialog.close(); return; }
+  if (answeredApprovals.has(asked.id) || (shownApproval === asked.id && dialog.open)) return;
+  shownApproval = asked.id;
+  byId("approval-title").textContent = `${asked.connection} asks you to approve ${asked.tool}`;
+  byId("approval-message").textContent = asked.message || "";
+  byId("approval-arguments").textContent = asked.arguments || "{}";
+  byId("approval-error").textContent = "";
+  const box = byId("approval-choices"); box.replaceChildren();
+  for (const choice of asked.choices) {
+    const button = document.createElement("button"); button.type = "button"; button.textContent = choice;
+    button.addEventListener("click", () => answerApproval(asked.id, choice)); box.append(button);
+  }
+  openApproval();
+}
+// The keyboard goes to the question, not to a choice, and for half a second no choice is taken:
+// a Return or space typed in the editor as the question arrives answered it (review 2026-12-04, TS3).
+// Every opening goes through here, the one after Escape too (review of the fixes, PS4).
+function openApproval() {
+  const dialog = byId("approval-dialog");
+  if (!dialog.open) dialog.showModal();
+  approvalShownAt = performance.now();
+  byId("approval-message").focus();
+}
+let approvalShownAt = 0;
+async function answerApproval(id, choice) {
+  if (performance.now() - approvalShownAt < 500) return;
+  try { const state = await api("/api/approve", {id:liveJob.id, approval:id, choice}); answeredApprovals.add(id); byId("approval-dialog").close(); updateLiveStatus(state); }
+  catch (error) { byId("approval-error").textContent = error.message; }
+}
+byId("approval-none").addEventListener("click", () => { if (shownApproval) answerApproval(shownApproval, null); });
+byId("approval-dialog").addEventListener("cancel", event => event.preventDefault());
+// Browsers let Escape close a dialog the person has not clicked in yet: an unanswered question comes back.
+byId("approval-dialog").addEventListener("close", () => {
+  const asked = liveJob && !liveJob.done && liveJob.approval;
+  if (serverGone) return;  // closed because TeamRunner stopped: the page's text must stay reachable (TB15)
+  if (asked && asked.id === shownApproval && !answeredApprovals.has(asked.id)) openApproval();
+});
 function renderLive() {
   if (liveRender !== null) cancelAnimationFrame(liveRender);
   liveRender = null;

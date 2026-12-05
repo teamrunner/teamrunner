@@ -16,11 +16,24 @@ TOOLS: dict[str, frozenset[str]] = {
     "run_code": frozenset({"network", "paths"}),
     "read_email": frozenset({"mailbox", "max_chars", "only_input"}),
     "save_draft": frozenset({"mailbox", "max_chars", "reply_only"}),
+    "about_now": frozenset({"timezone", "fixed"}),  # D176, D184
 }
 
 # The kinds of file `types` may list; PDF is the only one in 0.1.
 FILE_TYPES = frozenset({"pdf"})
 
 
+# A connection's tool (`gmail.create_draft`, D171): TeamRunner cannot see inside it, so it
+# takes the general guardrails and `arguments` (D180), the only ones it can enforce.
+CONNECTION_GUARDRAILS = frozenset({"arguments"})
+
+
+def is_connection_tool(tool: str) -> bool:
+    from .connections import split_tool
+    return tool not in TOOLS and split_tool(tool) is not None
+
+
 def guardrails_of(tool: str) -> frozenset[str]:
+    if is_connection_tool(tool):
+        return GENERAL_GUARDRAILS | CONNECTION_GUARDRAILS
     return GENERAL_GUARDRAILS | TOOLS[tool]

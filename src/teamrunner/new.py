@@ -18,6 +18,7 @@ import shutil
 from pathlib import Path
 
 from .ids import insert_at_top, new_ulid, reads_with_id, write_team_id
+from .links import is_link, loops_back, scan
 from .loader import MODELS_DIR, RUNS_DIR, TEAM_FILE, split_frontmatter
 
 GITIGNORE = "# Runs are kept here, outside version control\nruns/\n"
@@ -94,6 +95,7 @@ def copy_experiment(source: Path, folder: Path) -> tuple[Path, list[str], list[P
     _check_name(folder.name)
     if folder.exists():
         raise NewError(f"{folder} already exists; `new` never writes over anything")
+    _no_links_out(source)
     found = workspace.remembered()
     teams = found[0] / "teams" if found else (
         folder.resolve().parent.parent / "teams" if folder.resolve().parent.name == "experiments" else None)
@@ -111,7 +113,7 @@ def copy_experiment(source: Path, folder: Path) -> tuple[Path, list[str], list[P
     def skip(directory, names):
         here = Path(directory)
         return {n for n in names if n in (".git", ".DS_Store", ".env")
-                or (here == source and n in (RUNS_DIR, "conditions"))}
+                or (here == source and n in (RUNS_DIR, "conditions")) or _loop(source, here, n)}
 
     shutil.copytree(source, folder, ignore=skip, symlinks=False)
     for name, place in plans:
@@ -135,7 +137,7 @@ def create(folder: Path) -> Path:
     (folder / TEAM_FILE).write_text(
         f"name: {folder.name}\n"
         "description: \"\"   # one line: what this team does\n", encoding="utf-8", newline="\n")
-    write_team_id(folder / TEAM_FILE)
+    write_team_id(folder / TEAM_FILE, within=folder)
     (folder / ".gitignore").write_text(GITIGNORE, encoding="utf-8", newline="\n")
     return folder
 
@@ -165,6 +167,22 @@ def _restamp_member(path: Path, what: str) -> None:
     path.write_text("---\n" + _restamp(front, what) + "---\n" + body, encoding="utf-8", newline="\n")
 
 
+def _no_links_out(source: Path) -> None:
+    """`new --from` copies nothing through a link that leaves the source: the copy would make
+    a private file a real file of the new team (D183 (1), amended 2026-12-04; review S10)."""
+    out = scan(source, hidden=True)  # new copies hidden folders, .git apart
+    if out:
+        listed = "\n".join(f"  {link.relative_to(source)}  →  {target}" for link, target in out)
+        raise NewError(f"{source} has links that lead out of it, and `new` copies nothing through them:\n"
+                       f"{listed}\nCopy them in first with `teamrunner gather {source}`, or remove them. "
+                       "Nothing was copied.")
+
+
+def _loop(source: Path, here: Path, name: str) -> bool:
+    path = here / name
+    return is_link(path) and loops_back(source, path)  # a Windows junction too (PB6)
+
+
 def copy_from(source: Path, folder: Path) -> tuple[Path, list[str]]:
     """Copy a team folder into a new one. Returns it, and warnings to show."""
     source, folder = Path(source).resolve(), Path(folder)
@@ -173,12 +191,13 @@ def copy_from(source: Path, folder: Path) -> tuple[Path, list[str]]:
         raise NewError(f"{source} is not a team folder: it has no {TEAM_FILE}")
     if folder.exists():
         raise NewError(f"{folder} already exists; `new` never writes over anything")
+    _no_links_out(source)
     warnings = []
 
     def skip(directory, names):
         here = Path(directory)
         left = {n for n in names if n == ".git" or n == ".DS_Store" or n == ".env"
-                or (here == source and n == RUNS_DIR)}
+                or (here == source and n == RUNS_DIR) or _loop(source, here, n)}
         if ".env" in names:
             warnings.append(f"{(here / '.env').relative_to(source.parent)} was not copied: "
                             "keys live in ~/.teamrunner/.env")

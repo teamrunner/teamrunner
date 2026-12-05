@@ -68,8 +68,13 @@ def deno_bin() -> str:
 
 
 def _gather(folder: Path, mount: str, files: dict, budget: list[int]) -> None:
+    from ..links import real, within
+    inside = real(folder)
     for path in sorted(folder.rglob("*")):
         if path.is_file():
+            if not within(real(path), inside):  # review TS5, PS1: a `paths:` folder's link out
+                raise SandboxError(f"{path} is a link that leads out of {folder}, so it is not copied in; "
+                                   "remove it, or put a copy of what it leads to in the folder")
             budget[0] -= path.stat().st_size
             if budget[0] < 0:
                 raise SandboxError("the folders to copy in hold more than 100 MB")
@@ -185,7 +190,7 @@ async def fetch_for_code(asked: dict) -> dict:
                         return {"error": "TeamRunner refused the reply: it is larger than 25 MB"}
     except Refused as e:
         return {"error": f"TeamRunner refused: {e}"}
-    except httpx.HTTPError as e:
+    except (httpx.HTTPError, UnicodeError) as e:  # a host name too long to encode (review 2026-12-04, NS11)
         return {"error": f"the request failed: {e}"}
     kept = [(k, v) for k, v in response.headers.multi_items()
             if k.lower() not in ("content-encoding", "content-length", "transfer-encoding", "connection")]

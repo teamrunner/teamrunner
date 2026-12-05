@@ -25,6 +25,7 @@ from . import __version__, ir
 from .environment import environment
 from .build import load_team
 from .builtin_tools import Context
+from .connections import approver
 from .checks import Check, Problem, LISTERS, litellm_data, litellm_params, needed_keys, rehearsal_check, run_check
 from .console import Console
 from .engine import Engine, FlowError
@@ -56,6 +57,10 @@ class Options:
     verbose: bool = False
     quiet: bool = False
     ask: Ask | None = None  # None when no one is at the keyboard
+    # D181: shows the person a connection's approval question and returns their choice, or None.
+    # A plain function blocks the run while it asks (the terminal); an async one waits (the page).
+    # None when nobody can answer: calls that need approval are refused
+    approve: Callable | None = None
     rehearse: bool = False  # D115: no model; placeholder words and random answers
     # Experiments (D138): the run's seed, the folder made for it, and its `experiment` block
     seed: int | None = None
@@ -67,6 +72,9 @@ class Options:
     max_cost_from: str | None = None
     # D138 (8): a stopped run's folder, whose turns this run reuses before calling models
     continue_from: Path | None = None
+    # D183 (8): an experiment's run reads a copy in which its links are plain files, so the links
+    # its base followed are handed over for record.json (review 2026-12-04, TB19)
+    links_followed: list | None = None
 
 
 @dataclass
@@ -189,7 +197,9 @@ def run_team(folder: Path, options: Options, model_factory: Callable[..., Model]
     """`wrap`, when given, wraps whatever model the run uses — an experiment's
     ceiling sees every call this way (D138 (6)). A rehearsal has no ceiling."""
     started = time.monotonic()
-    team, report = load_team(Path(folder), write_ids=True)
+    # An experiment's run reads a copy made for it: an id written there would be new in every run
+    # for a shared file that has none (D183 (6)), so ids are written only when it is built (TB11).
+    team, report = load_team(Path(folder), write_ids=options.experiment is None)
     if team is None:
         return Outcome("could_not_start", EXIT["could_not_start"], report=report,
                        reason="the team's files have errors; `teamrunner validate` lists them")
@@ -219,7 +229,10 @@ def run_team(folder: Path, options: Options, model_factory: Callable[..., Model]
         seed = None
     prices = None if options.rehearse else load_prices()
     for problem in prices.problems if prices else []:
-        check.problems.append(Problem("prices.yaml", [], problem, "fix the line, or remove it to use the default"))
+        check.problems.append(Problem(prices.shown, [], problem, "fix the line, or remove it to use the default"))
+    if prices:
+        from .settings import notes
+        check.warnings.extend(prices.notes + notes())
     rehearsal = {"seed": seed} if options.rehearse else None
     if console:
         if options.rehearse:
@@ -269,7 +282,9 @@ def run_team(folder: Path, options: Options, model_factory: Callable[..., Model]
     try:
         copy_files(given, run.inputs_dir)
         values = {name: item.value for name, item in given.items()}
-        secrets = list(keys.values.values())
+        from .connections import run_secrets
+        secrets = list(keys.values.values()) + run_secrets(
+            m.tool for m in team.members.values() if m.kind == "toolkeeper" and "." in str(m.tool or ""))
         log = Log(on_event=lambda e: (run.write_event(e), console.on_event(e) if console else None,
                                      on_event(e) if on_event else None), secrets=secrets)
         started_at = datetime.now(timezone.utc)
@@ -278,7 +293,8 @@ def run_team(folder: Path, options: Options, model_factory: Callable[..., Model]
                                 **({"via": item.via} if item.via else {})} for name, item in given.items()}
         print_fp = fingerprint(team.package_top)
         price_list = _price_list(team, prices) if prices is not None else None
-    except (OSError, UnicodeError) as e:
+        members_record = _members_record(team, values)  # inside: a failure leaves no empty folder (NC3)
+    except (OSError, UnicodeError, MissingInput) as e:
         run.close()
         if options.run_folder is None:
             import shutil
@@ -287,11 +303,6 @@ def run_team(folder: Path, options: Options, model_factory: Callable[..., Model]
         if console:
             console.say(console.paint.red(f"✗ {reason}"))
         return Outcome("could_not_start", EXIT["could_not_start"], report=report, reason=reason)
-    try:
-        members_record = _members_record(team, values)
-    except MissingInput as e:  # validate and resolve make this unreachable; kept as a guard
-        run.close()
-        return Outcome("could_not_start", EXIT["could_not_start"], run.path, report, str(e))
     log.emit({"event": "run_started", "teamrunner_version": __version__, "team": team.name,
               "entry": entry_path(team),
               "inputs": inputs_record, "fingerprint": print_fp, "flow": team.flow.source,
@@ -321,7 +332,9 @@ def run_team(folder: Path, options: Options, model_factory: Callable[..., Model]
             model = Guarded(model, ceiling, prices)
         # An experiment counts tool costs once each run is done; a single run, as each call is made (C9).
         context = Context(run.inputs_dir, run.path / "work", keys.values, team.package_top,
-                          rehearsal=options.rehearse, prices=prices, inputs=values, ceiling=ceiling)
+                          rehearsal=options.rehearse, prices=prices, inputs=values, ceiling=ceiling,
+                          connection_tools=check.connection_tools,
+                          approve=approver(options.approve) if options.approve else None)
         context.work_dir.mkdir(exist_ok=True)
         replay = None
         if options.continue_from is not None:
@@ -406,6 +419,11 @@ def run_team(folder: Path, options: Options, model_factory: Callable[..., Model]
         "ceiling": ({"max_cost_usd": options.max_cost, "from": options.max_cost_from}
                     if options.max_cost is not None else None),
     }
+    if report.links_followed:  # D183 (8): the links this run read through, given --follow-links
+        record["links_followed"] = [{"link": link.relative_to(team.package_top).as_posix(), "leads_to": str(target)}
+                                    for link, target in report.links_followed]
+    elif options.links_followed:
+        record["links_followed"] = options.links_followed
     log.emit({"event": "run_finished", "status": status, "reason": reason,
               "flow_path": flow_path,
               "turns": record["turns"], "tool_calls": record["tool_calls"],

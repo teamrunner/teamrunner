@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://teamrunner.dev/schemas/0.1/member.schema.json",
+  "$id": "https://teamrunner.dev/schemas/member.schema.json",
   "title": "member frontmatter",
-  "description": "The settings block at the top of a member's .md file (SPEC §1).",
+  "description": "The settings block at the top of a member's .md file.",
   "type": "object",
   "properties": {
     "id": {"$ref": "#/$defs/ulid"},
@@ -55,7 +55,7 @@
     "model": {
       "type": "string",
       "pattern": "^\\s*([A-Za-z0-9_.-]+/[^,\\s]+|[^/,\\s]+\\.yaml)(\\s*,\\s*([A-Za-z0-9_.-]+/[^,\\s]+|[^/,\\s]+\\.yaml))*\\s*$",
-      "x-expect": "a model written `provider/name` (`openai/gpt-5`) or a profile in models/ (`careful.yaml`); several, separated by commas, are tried in order"
+      "x-expect": "a model written `provider/name` (`openai/gpt-6-luna`) or a profile in models/ (`careful.yaml`); several, separated by commas, are tried in order"
     },
     "output_field": {
       "x-expect": "a list of options (`[pass, fail]`), `\"\"` for text, a number, `true`/`false`, or `{type: ..., options: [...]}`",
@@ -89,10 +89,11 @@
         "network": {"type": "boolean", "x-expect": "`true` or `false`"},
         "keep_results": {"type": "boolean", "x-expect": "`true` or `false`"},
         "domains": {"$ref": "#/$defs/strings"},
-        "paths": {"$ref": "#/$defs/strings"},
+        "paths": {"type": "array", "minItems": 1, "items": {"type": "string"},
+                  "x-expect": "a list in brackets: `[data]`"},
         "types": {
           "type": "array", "minItems": 1, "items": {"enum": ["pdf"]},
-          "x-expect": "a list of file kinds; `[pdf]` is the only one in 0.1"
+          "x-expect": "a list of file kinds; `[pdf]` is the only one so far"
         }
       }
     },

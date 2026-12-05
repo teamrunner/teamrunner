@@ -31,9 +31,15 @@ FOLDER = "evaluations"
 ASK = "Give your evaluation now."
 
 
+def linked(run: Path) -> bool:
+    """The run's evaluations folder is a link (or a Windows junction): nothing goes through it."""
+    from .links import is_link
+    return is_link(run / FOLDER)
+
+
 def lines_of(run: Path, metric: str) -> list[dict]:
     path = run / FOLDER / f"{metric}.jsonl"
-    if not path.is_file():
+    if linked(run) or not path.is_file():  # never read through a linked folder (review 2026-12-04, NS2)
         return []
     out = []
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -121,15 +127,28 @@ async def _one(job: Job, model, waits) -> dict:
     started = time.monotonic()
     usage, cost, unknown, answered, output, said, wrong = {"input": 0, "output": 0}, 0.0, False, None, None, "", []
     charged = 0.0  # None once a call's charge is not reported (D120, amended)
+
+    def line(problem):
+        return {"run_id": job.record.get("run_id"), "metric": ev.name, "evaluator_hash": ev.version,
+                "evaluation": job.number, "prompt": prompt, "model_asked": ev.model, "model_answered": answered,
+                "output": output, "said": said, "problem": problem,
+                "usage": usage, "cost_usd": None if unknown else round(cost, 8),
+                "cost_charged_usd": None if charged is None else round(charged, 8),
+                "latency_ms": int((time.monotonic() - started) * 1000),
+                "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")}
     for attempt in range(1, MAX_TRIES + 1):
         for retry in range(len(waits) + 1):
             try:
                 reply = await model.complete(ev.model, dict(ev.params), messages, schema)
                 break
-            except TransientError:
+            except TransientError as e:
                 if retry == len(waits):
+                    _keep_paid(e, attempt, line)
                     raise
                 await asyncio.sleep(waits[retry])
+            except Exception as e:  # the ceiling, or any provider error: what earlier tries cost is kept
+                _keep_paid(e, attempt, line)
+                raise
         usage["input"] += reply.usage.get("input", 0)
         usage["output"] += reply.usage.get("output", 0)
         if reply.cost_usd is None:
@@ -144,23 +163,38 @@ async def _one(job: Job, model, waits) -> dict:
             break
         messages += [{"role": "assistant", "content": reply.text},
                      {"role": "user", "content": "Your reply did not fit: " + "; ".join(wrong) + ". Answer again."}]
-    return {"run_id": job.record.get("run_id"), "metric": ev.name, "evaluator_hash": ev.version,
-            "evaluation": job.number, "prompt": prompt, "model_asked": ev.model, "model_answered": answered,
-            "output": output, "said": said, "problem": "; ".join(wrong) if output is None else None,
-            "usage": usage, "cost_usd": None if unknown else round(cost, 8),
-            "cost_charged_usd": None if charged is None else round(charged, 8),
-            "latency_ms": int((time.monotonic() - started) * 1000),
-            "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")}
+    return line("; ".join(wrong) if output is None else None)
+
+
+def _keep_paid(error: BaseException, attempt: int, line) -> None:
+    """A try that fails after an earlier one was paid for: the line to save, with what was
+    spent, so the cost is counted and the ceiling stays right (review 2026-12-04, TB10). It
+    is not a grade (no output), so the evaluation is made again next time."""
+    if attempt > 1:
+        error.paid_line = line(f"stopped after a paid try: {type(error).__name__}: {error}")
+
+
+def _save_paid(job: Job, error: BaseException, done: dict) -> None:
+    paid = getattr(error, "paid_line", None)
+    if paid:
+        done["cost"] += paid["cost_usd"] or 0.0  # spent whether or not it can be written
+        try:
+            save(job, paid)
+        except OSError:
+            pass
 
 
 def save(job: Job, line: dict) -> None:
     folder = job.run / FOLDER
+    if linked(job.run):  # a shipped run whose evaluations folder points elsewhere (review 2026-12-04, NS2)
+        raise OSError(f"{folder} is a link; evaluations are never written through a link")
     folder.mkdir(exist_ok=True)
     path = folder / f"{job.evaluator.name}.jsonl"
     if not any(old.get("evaluator_hash") in (job.evaluator.same_as or {job.evaluator.version}) and old.get("source")
                for old in lines_of(job.run, job.evaluator.name)):
         line = {**line, "source": job.evaluator.source}  # the evaluator's text, the first time this version appears
-    with path.open("a", encoding="utf-8") as stream:
+    from .ids import open_no_link
+    with open_no_link(path) as stream:  # never through a link left at its name (D183 (7))
         stream.write(json.dumps(line, ensure_ascii=False, default=str) + "\n")
 
 
@@ -175,16 +209,30 @@ def run_jobs(jobs: list[Job], model, workers: int, waits=(2, 8, 30), cancel=None
             async with gate:
                 if cancel is not None and cancel.is_set():
                     return
+                if linked(job.run):  # refused before paying, not after (review of the fixes, PB5)
+                    done["failed"] += 1
+                    done.setdefault("errors", []).append(
+                        f"{job.evaluator.name}: {job.run / FOLDER} is a link; evaluations are never "
+                        "written through a link")
+                    return
                 try:
                     line = await _one(job, model, waits)
-                except CeilingReached:
+                except CeilingReached as e:
+                    _save_paid(job, e, done)
                     done["refused"] += 1
                     return
                 except Exception as e:  # a provider failure: kept out, tried again next time
+                    _save_paid(job, e, done)
                     done["failed"] += 1
                     done.setdefault("errors", []).append(f"{job.evaluator.name}: {type(e).__name__}: {e}")
                     return
-                save(job, line)
+                try:
+                    save(job, line)
+                except OSError as e:
+                    done["cost"] += line["cost_usd"] or 0.0  # paid whether or not it could be written (PB5)
+                    done["failed"] += 1
+                    done.setdefault("errors", []).append(f"{job.evaluator.name}: {e}")
+                    return
                 done["made" if line["output"] is not None else "failed"] += 1
                 done["cost"] += line["cost_usd"] or 0.0
 

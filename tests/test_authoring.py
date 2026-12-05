@@ -244,3 +244,18 @@ def test_the_page_says_plainly_when_the_model_fails_and_never_shows_the_key(tmp_
     assert failed["state"] == "failed" and not failed["kept"] and "sk-secret-123" not in failed["error"]
     assert failed["error"].startswith("the model could not write the team: AuthenticationError")
     assert not (tmp_path / "debate").exists()
+
+
+def test_agents_md_is_never_written_through_a_link(tmp_path):
+    """A dangling `AGENTS.md -> ~/.zshenv` once created that file (review 2026-12-04, TS11)."""
+    import pytest
+    from teamrunner.authoring import NotOurs, write_agents_md
+    project = tmp_path / "project"
+    project.mkdir()
+    try:
+        (project / "AGENTS.md").symlink_to(tmp_path / ".zshenv")
+    except OSError:
+        pytest.skip("this system does not let the test make a link")
+    with pytest.raises(NotOurs, match="is a link"):
+        write_agents_md(project)
+    assert not (tmp_path / ".zshenv").exists()

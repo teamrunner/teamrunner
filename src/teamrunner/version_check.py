@@ -77,7 +77,13 @@ def user_agent() -> str:
 def install_id() -> str | None:
     """A random id, made once and kept next to the cache. Tied to nothing: not the machine,
     the user or the network. Deleting it just makes a new one. None if it cannot be kept,
-    so a home folder that cannot be written does not count as a new install every run."""
+    so a home folder that cannot be written does not count as a new install every run.
+
+    TEAMRUNNER_INSTALL_ID, set to an id of the same form, is used instead of the file: one
+    person's sandboxes and fresh homes then count as one install, not a new one each time."""
+    fixed = os.environ.get("TEAMRUNNER_INSTALL_ID", "").strip().lower()
+    if _UUID4.fullmatch(fixed):
+        return fixed
     path = install_id_path()
     try:
         found = path.read_text(encoding="utf-8").strip()
@@ -87,7 +93,7 @@ def install_id() -> str | None:
         pass
     made = str(uuid.uuid4())
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)  # the home folder, private (review 2026-12-04, NS8)
         path.write_text(made + "\n", encoding="utf-8")
     except OSError:
         return None
@@ -140,7 +146,7 @@ def _load() -> dict:
 def _save(state: dict) -> None:
     try:
         path = cache_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)  # the home folder, private (review 2026-12-04, NS8)
         path.write_text(json.dumps(state), encoding="utf-8")
     except OSError:
         pass

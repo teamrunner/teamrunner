@@ -3,6 +3,7 @@
 """The daily version check (D148, D149): the client."""
 import io
 import json
+import os
 import socket
 import time
 import urllib.error
@@ -66,6 +67,24 @@ def test_deleting_the_id_makes_a_new_one():
     first = version_check.install_id()
     version_check.install_id_path().unlink()
     assert version_check.install_id() != first
+
+
+def test_a_fixed_install_id_is_used_and_no_file_is_made(lookup, monkeypatch):
+    sent, _ = lookup
+    fixed = "1097faf7-6e47-4326-a990-d735aee6d1f3"
+    monkeypatch.setenv("TEAMRUNNER_INSTALL_ID", fixed.upper())
+    assert version_check.install_id() == fixed
+    assert not version_check.install_id_path().exists()
+    run()
+    assert sent[0].get_header("X-teamrunner-install") == fixed
+
+
+@pytest.mark.parametrize("value", ["", "not-an-id", "1097faf7-6e47-1326-a990-d735aee6d1f3"])
+def test_a_malformed_fixed_id_is_ignored(monkeypatch, value):
+    monkeypatch.setenv("TEAMRUNNER_INSTALL_ID", value)
+    found = version_check.install_id()
+    assert UUID4.fullmatch(found) and found != value
+    assert version_check.install_id_path().read_text().strip() == found
 
 
 def test_the_request_is_a_plain_get_with_exactly_two_headers(lookup):
@@ -198,3 +217,15 @@ def test_the_cli_refuses_before_doing_anything(lookup, tmp_path, capsys):
     assert main(["new", str(tmp_path / "t")]) == 1
     assert not (tmp_path / "t").exists()
     assert "needs an update before it runs" in capsys.readouterr().err
+
+
+def test_the_home_folder_is_private_when_the_check_makes_it_first(tmp_path, monkeypatch):
+    """NS8 leftover (review 2026-12-04): the folder was 0755 when the version check made it."""
+    import stat
+    home = tmp_path / "fresh-home"
+    monkeypatch.setenv("TEAMRUNNER_HOME", str(home))
+    monkeypatch.delenv("TEAMRUNNER_INSTALL_ID", raising=False)
+    assert version_check.install_id()
+    assert version_check.install_id_path().parent == home
+    if os.name != "nt":  # Windows keeps a folder private by its parent, not its mode
+        assert stat.S_IMODE(home.stat().st_mode) == 0o700

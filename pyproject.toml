@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "teamrunner"
-version = "0.0.8"
+version = "0.0.9"
 description = "The experimentation platform for agent organizations — run multi-agent orchestrations and factorial experiments entirely from text files."
 readme = "README.md"
 license = "GPL-3.0-or-later AND MIT-0"
@@ -37,7 +37,8 @@ dependencies = [
     "pypdf>=6.21",  # read_page reads PDFs from anywhere: no older version with known hangs
     "httpx>=0.27",
     "deno>=2.9.8",
-    "mcp>=2.3,<3",
+    "mcp>=2.3,<2.4",  # connections.py imports a private module of mcp (review TB32)
+    "tzdata>=2024.1; sys_platform == 'win32'",  # Windows has no time zone data of its own (review TB3)
 ]
 
 [project.scripts]
@@ -52,13 +53,19 @@ Repository = "https://github.com/teamrunner/teamrunner"
 Issues = "https://github.com/teamrunner/teamrunner/issues"
 Changelog = "https://github.com/teamrunner/teamrunner/blob/main/CHANGELOG.md"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/teamrunner"]
+# A run folder in an example is never packed, even one a local run left there: it holds whole
+# prompts and tool results, such as the connector demo's mail (D185). Neither is a .env file.
+[tool.hatch.build]
+exclude = ["/examples/**/runs", "**/.env", "**/.env.*"]
 
 # The shipped examples (D116, D122) live once, at the top of the repository, and are
 # packed into the install as teamrunner/examples, where `new --from <name>` finds them.
+# They come in through `sources`, not force-include, so the exclude above applies to them.
+[tool.hatch.build.targets.wheel]
+only-include = ["src/teamrunner", "examples"]
+sources = {"src" = "", "examples" = "teamrunner/examples"}
+
 [tool.hatch.build.targets.wheel.force-include]
-"examples" = "teamrunner/examples"
 "LEGAL.md" = "teamrunner/LEGAL.md"
 "LICENSE" = "teamrunner/ui/static/license.txt"
 

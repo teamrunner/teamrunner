@@ -32,7 +32,7 @@ def test_explain_in_words(tmp_path):
     assert "fact_checker answers fail: back to for" in text
     assert "the third time fact_checker decides here, a choice that would go back is overridden: the block ends" in text
     assert "judge:research must end its turn with a request to library; the reply goes to judge alone" in text
-    assert "10 to 26 turns of members" in text  # 2 rounds of 4 to 12, then the judge's two
+    assert "10 to 26 turns in all, each one member speaking once" in text  # 2 rounds of 4 to 12, then the judge's two
 
 
 def test_turn_ranges(tmp_path):
@@ -53,6 +53,7 @@ def test_the_flow_as_a_picture(tmp_path):
     assert '{{"library (toolkeeper)"}}' in text  # toolkeeper steps in their own shape (D109)
     page = diagram_page(team)
     assert '<pre class="mermaid">flowchart TD' in page and "mermaid@12.3.0" in page
+    assert 'layout: "elk"' in page  # named, so a later Mermaid cannot switch it quietly (Kumar, 2026-12-01)
     # S10 (review 2026-11-16): the CDN copy is checked, and the page opened here needs no CDN.
     from teamrunner.explain import BUNDLED_MERMAID, MERMAID_INTEGRITY
     assert f'integrity="{MERMAID_INTEGRITY}" crossorigin="anonymous"' in page

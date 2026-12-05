@@ -12,12 +12,13 @@ import secrets
 import subprocess
 import os
 import sys
-from threading import RLock
+from threading import RLock, Thread
 from urllib.parse import parse_qs, quote, urlsplit
 import webbrowser
 
 from . import api, parts, describing, diagrams, experiment_jobs, experiments, jobs, runviews, stream
 from .. import crash
+from ..settings import diagram_direction
 from ..inputs import InputError
 from ..new import NewError, examples
 from ..workspace import is_workspace
@@ -217,7 +218,8 @@ class Handler(BaseHTTPRequestHandler):
                                 "examples": examples(), "feedback": feedback(),
                                 "workspace": is_workspace(self.server.root),
                                 "experiments": (self.server.root / "experiments").is_dir(),
-                                "teams": api.team_names(self.server.root)})
+                                "teams": api.team_names(self.server.root),
+                                "diagrams": diagram_direction()})
             elif request.path == "/api/team-contents":
                 self.send(200, api.team_contents(self.server.root, query.get("path", [""])[0]))
             elif request.path == "/api/files":
@@ -229,6 +231,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, api.show_member(self.server.root, query.get("path", [""])[0]))
             elif request.path == "/api/keys":
                 self.send(200, api.key_status(self.server.root, query.get("path", [""])[0]))
+            elif request.path == "/api/connections":
+                self.send(200, api.connection_status())
             elif request.path == "/api/explain":
                 self.send(200, api.explain_team(self.server.root, query.get("path", [""])[0]))
             elif request.path == "/api/diagram":
@@ -301,6 +305,9 @@ class Handler(BaseHTTPRequestHandler):
             if route == "/api/stop":
                 self.send(200, self.server.jobs.stop(data["id"]))
                 return
+            if route == "/api/approve":
+                self.send(200, self.server.jobs.answer(data["id"], data))
+                return
             if route == "/api/experiment-stop":
                 self.send(200, self.server.experiment_jobs.stop(data["path"]))
                 return
@@ -345,6 +352,24 @@ class Handler(BaseHTTPRequestHandler):
                     result = self.server.describing.start(data)
                 elif route == "/api/key":
                     result = api.set_key(data["name"], data["value"])
+                elif route == "/api/diagrams":
+                    result = api.set_diagrams(data.get("direction"))
+                elif route == "/api/connect":
+                    result = api.connect(data["name"], data.get("url"))
+                elif route == "/api/disconnect":
+                    result = api.disconnect(data["name"])
+                elif route == "/api/google-client":
+                    result = api.save_google_client(data["client_id"], data["value"])
+                elif route == "/api/google-sign-in":
+                    result = api.begin_google_sign_in()
+                elif route == "/api/google-forget":
+                    result = api.forget_google()
+                elif route == "/api/google-sign-in-cancel":
+                    result = api.cancel_google_sign_in()
+                elif route == "/api/connection-try":
+                    result = api.try_connection(data["name"])
+                elif route == "/api/connection-try-answer":
+                    result = api.answer_trial(data["approval"], data.get("choice"))
                 elif route == "/api/open-run-folder":
                     result = runviews.open_folder(root, data["path"])
                 else:
@@ -436,6 +461,13 @@ def opener_page(url: str) -> Path:
     return Path(name)
 
 
+def _warm_litellm():
+    try:
+        import litellm  # noqa: F401
+    except Exception:
+        pass  # the page that needs a price says what went wrong when it asks
+
+
 def serve(folder: Path) -> int:
     try:
         server = Server(folder)
@@ -444,6 +476,10 @@ def serve(folder: Path) -> int:
         return 1
     with server:
         print(f"TeamRunner · {server.root}\n{server.url}\nPress Ctrl+C to stop.", flush=True)
+        # LiteLLM's price table is read the first time a page shows a cost (an experiment's plan,
+        # a run estimate). Importing LiteLLM loads some 2,000 files: seconds on a cold disk, while the
+        # page waits with the files lock held. Load it now, while the person is still looking around.
+        Thread(target=_warm_litellm, name="warm-litellm", daemon=True).start()
         opener = None
         try:
             opener = opener_page(server.url)

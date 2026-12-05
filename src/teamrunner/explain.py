@@ -18,6 +18,7 @@ from pathlib import Path
 
 from . import ir
 from .engine import Engine, Result
+from .flowgraph import flowchart_way
 from .ir import DONE, STOP
 from .runs import all_runs, runs_folder
 
@@ -191,8 +192,11 @@ def explain(team: ir.Team) -> str:
 
     fewest, most, can_stop = turn_range(team)
     out += ["", "How long"]
-    span = f"{fewest} turns" if fewest == most else f"{fewest} to {most} turns"
-    out.append(f"  {span} of members" + (", or fewer if the flow stops early" if can_stop else ""))
+    # "3 turns" read as 3 rounds of debate; say what one turn is.
+    span = (f"{fewest} turn{'s' if fewest != 1 else ''}" if fewest == most
+            else f"{fewest} to {most} turns")
+    out.append(f"  {span} in all, each one member speaking once"
+               + (", or fewer if the flow stops early" if can_stop else ""))
     try:
         _, runs = runs_folder(team.folder)
         past = [r for r in all_runs(runs) if r.run.get("team") == team.name
@@ -213,7 +217,8 @@ def explain(team: ir.Team) -> str:
 # --- the flow as a picture (Mermaid) -------------------------------------------------------
 
 def mermaid(team: ir.Team) -> str:
-    lines = ["flowchart TD"]
+    whole, block_way = flowchart_way()
+    lines = [f"flowchart {whole}"]
     counter = [0]
 
     def node_id() -> str:
@@ -231,7 +236,7 @@ def mermaid(team: ir.Team) -> str:
             word = _step_words(team, s)
             if s.kind == "block":
                 lines.append(f'  subgraph {nid}["{label(word)}"]')
-                lines.append("  direction TB")
+                lines.append(f"  direction {block_way}")
                 draw(team.flow.blocks[s.name])
                 lines.append("  end")
             elif s.kind in (DONE, STOP):
@@ -294,7 +299,7 @@ def diagram_page(team: ir.Team, offline: bool = False) -> str:
 <pre class="mermaid">{text}</pre>
 <h2>In words</h2><pre class="words">{words}</pre>
 {script}
-<script>mermaid.initialize({{ startOnLoad: true, flowchart: {{ htmlLabels: false }} }});</script>
+<script>mermaid.initialize({{ startOnLoad: true, layout: "elk", flowchart: {{ htmlLabels: false }} }});</script>
 </body></html>
 """
 

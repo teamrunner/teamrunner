@@ -32,7 +32,7 @@ MAX_DESCRIPTION = 50_000  # bytes, by either route (D162)
 
 # Offered when no model is named, for whichever keys are set.
 DESCRIBE_MODELS = {"OPENAI_API_KEY": "openai/gpt-6-luna", "ANTHROPIC_API_KEY": "anthropic/claude-sonnet-5-5",
-                   "GEMINI_API_KEY": "gemini/gemini-2.5-pro"}
+                   "GEMINI_API_KEY": "gemini/gemini-pro-latest"}
 ALLOWED = re.compile(r"^(team\.yaml|[A-Za-z0-9_]+\.md|models/[A-Za-z0-9_]+\.yaml)\Z")
 
 ANSWER = """

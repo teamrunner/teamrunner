@@ -39,6 +39,7 @@
       </div>
       <div class="sidebar-foot">
         <button id="keys" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="11" r="2.8"/><path d="M7 9l6.5-6.5M11 5l2 2M9.3 6.7l1.5 1.5"/></svg>Set up keys</button>
+        <button id="connections" type="button" title="Connect Gmail, Google Calendar or another MCP server on this computer"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 9.5l3-3M5 7.5L3.6 8.9a2.5 2.5 0 0 0 3.5 3.5L8.5 11M11 8.5l1.4-1.4a2.5 2.5 0 0 0-3.5-3.5L7.5 5"/></svg>Connections</button>
         <p class="folder-path" id="folder-path"></p>
       </div>
     </aside>
@@ -169,17 +170,73 @@
     <form id="describe-form">
       <h2 id="describe-title">Describe a team</h2>
       <p>Say what the team should do, who is on it and in what order. A model writes the files, checks them and fixes its own mistakes. It costs a few cents on your own key.</p>
+      <div id="describe-nokey" class="describe-nokey" hidden>
+        <p><strong>This needs a key of your own.</strong> The free demo model cannot write a team. Add an OpenAI, Anthropic or Gemini key in Set up keys, then choose + Team again.</p>
+        <p>Without a key, start from an example instead: <code>demo</code>, <code>round_robin</code> and <code>multi_agent_debate</code> run on the free demo model.</p>
+        <button id="describe-keys" type="button">Set up keys</button>
+      </div>
+      <div id="describe-fields">
       <label for="describe-name">Name</label><input id="describe-name" required autocomplete="off">
       <label for="describe-text">Description</label>
       <textarea id="describe-text" rows="8" required placeholder="Two debaters argue for and against a topic for three rounds; a judge then picks the winner and says why."></textarea>
       <div class="describe-file"><button id="describe-load" type="button">Load from file…</button><input id="describe-file" type="file" accept=".txt,.md,text/plain,text/markdown" hidden><span id="describe-size"></span></div>
       <label for="describe-model">Model</label><select id="describe-model"></select>
+      </div>
       <p id="describe-status" role="status"></p>
       <ul id="describe-problems" hidden></ul>
       <pre id="describe-explain" hidden></pre>
       <p id="describe-error" role="alert"></p>
       <div class="dialog-actions"><button id="describe-cancel" type="button">Cancel</button><button id="describe-open" type="button" hidden>Open team</button><button id="describe-submit" type="submit">Write team</button></div>
     </form>
+  </dialog>
+  <dialog id="connections-dialog" aria-labelledby="connections-title">
+    <h2 id="connections-title">Connections</h2>
+    <p>Servers this computer is connected to. A team's toolkeeper names one of their tools, such as <code>gmail.search_threads</code>. Connections and sign-ins are kept in <code>~/.teamrunner</code>, never in a team or its git.</p>
+    <ul id="connection-list" class="connection-list"></ul>
+    <form id="google-setup" class="google-setup" hidden>
+      <h3>Your own Google sign-in client</h3>
+      <p>Google asks each person to make their own client, once. It works only for your Google account.</p>
+      <ol>
+        <li><a id="google-setup-link" target="_blank" rel="noopener noreferrer">Open Google's setup page</a> and sign in with your Google account.</li>
+        <li>Choose <strong>Create a new project</strong>. Keep the type <strong>Desktop app</strong> and keep <strong>“Use this client for an AI-powered agent”</strong> ticked.</li>
+        <li>Read Google's User Data Policy, agree if you are happy with it, and press <strong>Continue</strong>.</li>
+        <li>Paste the Client ID and Client Secret it shows here.</li>
+      </ol>
+      <label for="google-client-id">Client ID</label><input id="google-client-id" autocomplete="off" required placeholder="…apps.googleusercontent.com">
+      <label for="google-client-secret">Client secret</label><input id="google-client-secret" type="password" autocomplete="new-password" required>
+      <div class="dialog-actions"><button id="google-setup-cancel" type="button">Cancel</button><button id="google-setup-save" type="submit" class="primary">Save and sign in</button></div>
+    </form>
+    <form id="other-server" class="other-server" hidden>
+      <h3>Another MCP server</h3>
+      <label for="other-name">Name, as toolkeepers will write it</label><input id="other-name" autocomplete="off" required placeholder="such as notes">
+      <label for="other-url">The server's address, starting with https</label><input id="other-url" autocomplete="off" required placeholder="such as mcp.example.org/mcp">
+      <div class="dialog-actions"><button id="other-cancel" type="button">Cancel</button><button type="submit" class="primary">Connect</button></div>
+    </form>
+    <section id="connection-trial" class="connection-trial" hidden>
+      <h3 id="trial-title">Trying it</h3>
+      <p id="trial-about"></p>
+      <ul id="trial-steps"></ul>
+      <div id="trial-question" hidden>
+        <p><strong id="trial-question-title"></strong></p>
+        <p id="trial-question-message"></p>
+        <p>These are Google's own choices. TeamRunner never chooses for you.</p>
+        <div id="trial-choices" class="approval-choices"></div>
+        <div class="dialog-actions"><button id="trial-none" type="button">Choose nothing</button></div>
+      </div>
+    </section>
+    <p id="connections-status" role="status" aria-live="polite"></p>
+    <p id="connections-error" role="alert"></p>
+    <div class="dialog-actions"><button id="google-forget" type="button" hidden title="Delete your Google client and sign-in from this computer">Sign out of Google</button><button id="other-open" type="button">Add another server…</button><button id="connections-close" type="button">Close</button></div>
+  </dialog>
+  <dialog id="approval-dialog" aria-labelledby="approval-title">
+    <h2 id="approval-title">Approve?</h2>
+    <p id="approval-message" tabindex="-1"></p>
+    <p class="approval-asked">The team asked for:</p>
+    <pre id="approval-arguments" class="approval-arguments"></pre>
+    <p>These are the server's own choices. TeamRunner never chooses for you; the run waits until you do.</p>
+    <div id="approval-choices" class="approval-choices"></div>
+    <p id="approval-error" role="alert"></p>
+    <div class="dialog-actions"><button id="approval-none" type="button" title="The call is refused, and the run carries on">Choose nothing</button></div>
   </dialog>
   <dialog id="feedback-dialog" aria-labelledby="feedback-title">
     <h2 id="feedback-title">Feedback</h2>

@@ -1,0 +1,26 @@
+# Connector demo: the smallest team that uses your own accounts. Two
+# members, each on its own: one reads the newest email in your Gmail
+# inbox, the other the next event on your Google Calendar, and each says
+# what it found in a few lines. They do not need each other; they take
+# one turn each, in filename order.
+#
+# It writes nothing to your account: no draft, no reply, no change to the
+# calendar. What they found is the run's output.md.
+#
+# Needs Gmail and Google Calendar connected on this computer:
+# `teamrunner connect gmail` and `teamrunner connect gcal`, or Connections
+# in the browser page. Google asks you before it lets the team read mail:
+# answer in the terminal, or in the browser page's dialog.
+#
+# Who holds which key:
+#   inbox    (gmail.search_threads)  the mail reader: find the newest threads
+#   calendar (gcal.list_events)      the calendar reader: the next events
+#
+# Runs on Claude Haiku with your own Anthropic key: one email's sender,
+# subject and snippet, and one event, are read by Anthropic's model under
+# your account. To keep them on this computer, set default_model to a
+# local model, such as ollama/gpt-oss:20b.
+name: connector_demo
+description: Two members, each with one connection, print the newest email in your Gmail and the next event on your Google Calendar; writes nothing
+
+default_model: anthropic/claude-haiku-5-5

@@ -364,6 +364,20 @@ def test_the_name_connected_to_is_the_name_checked(monkeypatch):
         asyncio.run(_refuse_local(httpx.Request("GET", "http://faß.example/x")))
 
 
+def test_a_host_name_too_long_to_encode_is_answered_at_once(monkeypatch):
+    """NS11 leftover (review 2026-12-04): 32 × ß raised UnicodeEncodeError outside the
+    `try`, and the code waited until its timeout. Nothing is looked up or fetched here."""
+    import socket
+    from teamrunner.sandbox import fetch_for_code
+
+    def lookup(host, *a, **k):
+        str(host).encode("idna")  # what the system's lookup does first
+        raise OSError("no network in this test")
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    answer = asyncio.run(fetch_for_code({"url": "http://" + "ß" * 32 + ".example/"}))
+    assert set(answer) == {"error"}
+
+
 MAIL = """\
 Message-ID: <m001@mail.example>
 From: Rosa Diaz <rosa@clients.example>
@@ -426,3 +440,87 @@ def test_read_email_can_hand_over_only_the_runs_own_email(tmp_path):
     with pytest.raises(Refused, match="hands over only m001"):
         asyncio.run(builtin_tools.read_email({"id": "m002"}, {"only_input": "email"}, ctx))
     assert "Logo files" in asyncio.run(builtin_tools.read_email({"id": "m002"}, {}, ctx)).text
+
+
+# --- now (D176) ---------------------------------------------------------------------------
+
+def test_now_tells_a_fixed_moment_in_its_time_zone(tmp_path):
+    ctx = Context(tmp_path / "inputs", tmp_path / "work")
+    answer = asyncio.run(builtin_tools.about_now({}, {"fixed": "2026-11-09T08:30", "timezone": "America/Los_Angeles"}, ctx))
+    assert answer.text.startswith("Monday, 9 November 2026, 08:30 (America/Los_Angeles, UTC-08:00).")
+    assert "2026-11-09T08:30:00-08:00" in answer.text and answer.service == "fixed clock"
+    # a moment with its own offset is shown in the clock's zone
+    answer = asyncio.run(builtin_tools.about_now({}, {"fixed": "2026-11-09T16:30:00+00:00", "timezone": "Europe/London"}, ctx))
+    assert answer.text.startswith("Monday, 9 November 2026, 16:30 (Europe/London, UTC+00:00).")
+
+
+def test_now_reads_the_clock(tmp_path):
+    from datetime import datetime, timezone
+    ctx = Context(tmp_path / "inputs", tmp_path / "work")
+    answer = asyncio.run(builtin_tools.about_now({}, {"timezone": "UTC"}, ctx))
+    assert datetime.now(timezone.utc).strftime("%Y-%m-%d") in answer.text
+    assert answer.service == "this computer's clock"
+    assert asyncio.run(builtin_tools.about_now({}, {}, ctx)).text  # the machine's own zone
+
+
+CLOCK = "---\nkind: toolkeeper\ntools:\n  about_now: {timezone: America/Chicago, fixed: 2026-11-09T08:30}\nothers: standard\n---\nI tell the time.\n"
+
+
+def test_a_clock_toolkeeper_validates(tmp_path):
+    from teamrunner.validate import validate
+    assert validate(debate(tmp_path, **{"clock.md": CLOCK})).ok
+
+
+@pytest.mark.parametrize("change, message", [
+    (("America/Chicago", "Mars/Olympus"), "`timezone` should be a time zone by its name"),
+    (("2026-11-09T08:30", "next tuesday"), "`fixed` should be a date and time"),
+    (("fixed:", "frozen:"), "`about_now` has no guardrail `frozen`"),
+])
+def test_clock_mistakes(tmp_path, change, message):
+    from teamrunner.validate import validate
+    report = validate(debate(tmp_path, **{"clock.md": CLOCK.replace(*change)}))
+    assert any(p.message.startswith(message) for p in report.problems.errors), \
+        [p.message for p in report.problems.errors]
+
+
+@pytest.mark.parametrize("tool", ["about_you", "about_org", "about_run"])
+def test_the_rest_of_the_family_is_reserved_for_later(tmp_path, tool):
+    """D184: about_you, about_org and about_run are names kept for later versions, not tools of a connection."""
+    from teamrunner.validate import validate
+    report = validate(debate(tmp_path, **{"facts.md": CLOCK.replace("about_now: {timezone: America/Chicago, "
+                                                                     "fixed: 2026-11-09T08:30}", f"{tool}: {{}}")}))
+    assert any(p.message.startswith(f"`{tool}`") and "later version" in p.message for p in report.problems.errors), \
+        [p.message for p in report.problems.errors]
+
+
+def test_now_is_now_about_now(tmp_path):
+    """D184: `now` was renamed before 0.0.9 shipped; the old word is not a tool."""
+    from teamrunner.validate import validate
+    report = validate(debate(tmp_path, **{"clock.md": CLOCK.replace("about_now:", "now:")}))
+    assert any("`now` is not a built-in tool" in p.message for p in report.problems.errors)
+
+
+def test_now_reads_a_z_offset_and_refuses_the_calendar_s_edge():
+    # Python 3.10 reads no trailing `Z` (review TB2); a moment past the calendar's edge is no moment (TB18)
+    from datetime import timezone
+    assert builtin_tools.fixed_moment("2026-11-09T08:30Z", timezone.utc).hour == 8
+    assert builtin_tools.fixed_moment("0001-01-01T00:00+14:00", timezone.utc) is None
+
+
+def test_now_without_a_named_zone_uses_the_local_offset(tmp_path, monkeypatch):
+    # Windows names its zone "Central Standard Time", which no database reads: the clock then
+    # answers in the machine's own offset, not UTC (review TB3)
+    from datetime import datetime
+    monkeypatch.setattr(builtin_tools, "machine_timezone", lambda: "Central Standard Time")
+    ctx = Context(tmp_path / "inputs", tmp_path / "work")
+    answer = asyncio.run(builtin_tools.about_now({}, {}, ctx))
+    local = datetime.now().astimezone()
+    offset = local.strftime("%z")
+    assert f"UTC{offset[:3]}:{offset[3:]}" in answer.text
+
+
+def test_a_timezone_says_when_zone_data_is_missing(tmp_path, monkeypatch):
+    from teamrunner.validate import validate
+    monkeypatch.setattr(builtin_tools, "zone_of", lambda name: None)
+    result = validate(debate(tmp_path, **{"clock.md": CLOCK}))
+    assert not result.ok and "no time zone data" in str(result.problems)

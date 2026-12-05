@@ -46,9 +46,11 @@ class Context:
     keys: dict[str, str] = field(default_factory=dict)  # the tools' keys, found before the run
     package_top: Path | None = None  # where `paths` are read from
     rehearsal: bool = False  # D115: requests are checked, but no tool runs
-    prices: object = None  # prices.Prices: overrides from ~/.teamrunner/prices.yaml (D120)
+    prices: object = None  # prices.Prices: overrides from settings.yaml's `prices:` (D120, D182)
     ceiling: object = None  # a single run's ceiling.Ceiling: a priced tool call is set aside from it first
     inputs: dict = field(default_factory=dict)  # this run's input values, for `only_input`
+    connection_tools: dict = field(default_factory=dict)  # `gmail.search_threads` -> its server's description and schema, found before the run
+    approve: object = None  # connections.Approve: shows the person a server's approval question (D181); None when nobody can answer
 
 
 @dataclass
@@ -162,7 +164,7 @@ def _public(host: str) -> bool:
     for name in _names(host):
         try:
             infos = socket.getaddrinfo(name, None)
-        except OSError:
+        except (OSError, UnicodeError):  # a label too long to encode (review 2026-12-04, NS11)
             continue  # let the request fail on its own, with its own message
         for info in infos:
             address = ipaddress.ip_address(info[4][0].split("%")[0])
@@ -343,9 +345,13 @@ def find_email(asked: str, guardrails: dict, ctx: Context):
     asked = asked.strip().removesuffix(".eml")
     if not EMAIL_ID.fullmatch(asked):
         raise Refused("an email is asked for by its id, such as m001")
-    path = mailbox_folder(guardrails, ctx) / f"{asked}.eml"
+    folder = mailbox_folder(guardrails, ctx)
+    path = folder / f"{asked}.eml"
     if not path.is_file():
         raise Refused(f"there is no email {asked} in the mailbox")
+    from .links import real, within
+    if not within(real(path), real(folder)):  # a link out of the mailbox, to ~/.netrc say (review TS5, PS1)
+        raise Refused(f"the email {asked} is a link that leads out of the mailbox, so it is not read")
     return asked, BytesParser(policy=policy.default).parsebytes(path.read_bytes())
 
 
@@ -423,6 +429,94 @@ async def save_draft(args: dict, guardrails: dict, ctx: Context) -> Answer:
                   service="outbox folder")
 
 
+# --- about_now: the clock on the office wall (D176, D184) ---------------------------------
+
+def machine_timezone() -> str:
+    """This machine's time zone by its IANA name where the system says it, else its abbreviation."""
+    import os
+    zone = os.environ.get("TZ", "").lstrip(":")
+    if zone:
+        return zone
+    try:
+        target = os.path.realpath("/etc/localtime")
+        if "zoneinfo/" in target:
+            return target.split("zoneinfo/", 1)[1]
+    except OSError:
+        pass
+    try:
+        name = Path("/etc/timezone").read_text(encoding="utf-8").strip()
+        if name:
+            return name
+    except OSError:
+        pass
+    from datetime import datetime
+    return datetime.now().astimezone().tzname() or "UTC"
+
+
+def zone_data_missing() -> bool:
+    """True when this Python has no time zone database at all (Windows without `tzdata`)."""
+    return zone_of("America/Chicago") is None
+
+
+def zone_of(name: str):
+    """The time zone a `timezone` guardrail names; None when it names none TeamRunner knows."""
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def fixed_moment(value, zone):
+    """A `fixed` guardrail as a moment in time; None when it is not one. A moment written
+    without a UTC offset is read in the clock's time zone."""
+    from datetime import date, datetime
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, date):
+        moment = datetime(value.year, value.month, value.day)
+    elif isinstance(value, str):
+        text = value.strip()
+        if text[-1:] in ("Z", "z"):  # Python 3.10 reads no `Z`; 3.11 does (review TB2)
+            text = text[:-1] + "+00:00"
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    try:
+        return moment.replace(tzinfo=zone) if moment.tzinfo is None else moment.astimezone(zone)
+    except (OverflowError, ValueError):  # a moment at the calendar's edge (review TB18)
+        return None
+
+
+def clock_text(moment, zone_name: str) -> str:
+    offset = moment.strftime("%z")
+    offset = f"UTC{offset[:3]}:{offset[3:]}" if offset else "UTC"
+    return (f"{moment.strftime('%A')}, {moment.day} {moment.strftime('%B %Y')}, "
+            f"{moment.strftime('%H:%M')} ({zone_name}, {offset}).\n"
+            f"As a timestamp: {moment.isoformat(timespec='seconds')}")
+
+
+async def about_now(args: dict, guardrails: dict, ctx: Context) -> Answer:
+    """The date and time: the machine's clock, or the one moment `fixed` sets."""
+    from datetime import datetime
+    name = str(guardrails.get("timezone") or machine_timezone())
+    zone = zone_of(name)
+    if zone is None:
+        # The machine's zone has no name TeamRunner can read (Windows names it "Central Standard
+        # Time"; a POSIX `TZ`): use its present offset rather than UTC (review TB3).
+        local = datetime.now().astimezone()
+        zone, name = local.tzinfo, local.tzname() or "local time"
+    if "fixed" in guardrails:
+        moment = fixed_moment(guardrails["fixed"], zone)
+        if moment is None:
+            raise Refused("this clock is set to a moment it cannot read")
+        return Answer(clock_text(moment, name), service="fixed clock")
+    return Answer(clock_text(datetime.now(zone), name), service="this computer's clock")
+
+
 TOOLS: dict[str, Tool] = {
     "web_search_brave": Tool("web_search_brave", "Searches the web: a query in, titles, links and snippets out.",
                        {"type": "object", "properties": {"query": {"type": "string"}},
@@ -449,6 +543,13 @@ TOOLS: dict[str, Tool] = {
                            "body": {"type": "string", "description": "the reply's text"},
                            "to": {"type": "string", "description": "who it goes to; leave out to answer the sender"}},
                         "required": ["reply_to", "body"], "additionalProperties": False}, save_draft),
+    "about_now": Tool("about_now", "Tells the date and time: today's date, the day of the week, the time "
+                      "and the time zone. It takes nothing.",
+                      {"type": "object", "properties": {}, "additionalProperties": False}, about_now),
 }
 NOT_BUILT: dict[str, str] = {}  # tool -> why this version cannot run it yet
+# The rest of the family (D184): reserved names, so no team uses them for something else.
+LATER_TOOLS = {"about_you": "personal facts about the person the team works for",
+               "about_org": "facts about the organization that person works for",
+               "about_run": "facts about the run itself, such as its cost so far"}
 TOOL_KEYS = {"web_search_brave": BRAVE_KEY}

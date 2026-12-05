@@ -170,7 +170,11 @@ def plan(folder: Path, out, prices=None, walks: int = WALKS, max_cost: float | N
         say(f"  round {r:>3}  " + " · ".join(s.condition for s in row))
     say("")
 
-    _estimate(exp, out, prices if prices is not None else load_prices(), walks, *ceiling_of(exp, max_cost))
+    prices = prices if prices is not None else load_prices()
+    _estimate(exp, out, prices, walks, *ceiling_of(exp, max_cost))
+    for problem in prices.problems:  # the estimate above used list prices instead (review 2026-12-04, TB16)
+        say(out.paint.red(f"✗ {prices.shown}  {problem}"))
+        say(out.paint.yellow("! the estimate uses list prices; a real run will not start until this is fixed"))
     for w in warnings:
         say(out.paint.yellow(f"! {_where(w, root)}  {w.message}"))
     needed = keys_needed(exp)

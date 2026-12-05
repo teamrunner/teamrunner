@@ -52,7 +52,8 @@ def test_browser_lists_every_shipped_example_without_changing_it(example):
         shown = json.loads(body)
         shown.pop("feedback")
         assert shown == {"name": example, "folder": str(root.resolve()), "team": True,
-                         "examples": examples(), "workspace": False, "experiments": False, "teams": []}
+                         "examples": examples(), "workspace": False, "experiments": False, "teams": [],
+                         "diagrams": "down"}
         status, _, body = get(server, "/api/files")
         assert status == 200
         entries = json.loads(body)["entries"]
@@ -593,8 +594,14 @@ def test_online_and_flow_refuse_external_key_and_run_links(ui_team, tmp_path):
     except OSError:
         pytest.skip("Symlinks unavailable")
     with running(ui_team) as server:
-        assert post(server, "/api/validate", {"path": "debate"})[0] == 403
-        assert get(server, "/api/explain?path=debate")[0] == 403
+        # D183: links out of the package stop the team before anything is read through them
+        status, result = post(server, "/api/validate", {"path": "debate"})
+        assert status == 403 or (status == 200 and not result["ok"]
+                                 and sum("does not follow a link" in p["message"] for p in result["problems"]) == 2)
+        status, _, body = get(server, "/api/explain?path=debate")
+        assert status == 403 or json.loads(body)["text"].startswith("Fix the validation errors")
+    assert not any(records.iterdir())
+    assert env.read_text() == "OPENROUTER_API_KEY=outside"
 
 
 def test_validation_assigns_ids_like_the_cli_and_updates_file_revision(ui_team):
@@ -852,7 +859,8 @@ def test_start_rehearsal_streams_to_completion_and_resumes_by_event_id(ui_team):
         # The run timeline's rows come with the log, one per turn so far, and whole again on resume.
         rows = [frame["data"] for frame in frames if frame["event"] == "digest"]
         assert [turn["seq"] for turn in rows[-1]] == [e["seq"] for e in logs if e["event"] == "agent_message"]
-        assert frames[-2]["event"] == "digest"
+        # the last digest comes before done; a status frame may land between them
+        assert [f["event"] for f in frames if f["event"] != "status"][-2] == "digest"
         final = finish_job(server, job)
         record = json.loads((ui_team / final["folder"] / "record.json").read_text())
         assert record["status"] == "completed" and record["cost_usd"] == 0
@@ -1011,9 +1019,12 @@ def test_runs_directory_cannot_redirect_a_new_run_outside_root(ui_team, tmp_path
         (ui_team / "debate/runs").symlink_to(tmp_path, target_is_directory=True)
     except OSError:
         pytest.skip("Symlinks unavailable")
+    before = sorted(tmp_path.iterdir())
     with running(ui_team) as server:
-        assert post(server, "/api/start", {"path":"debate", "rehearse":True})[0] == 403
+        # 403 from the page's own guard, or 422 from D183: the link out of the package is not followed
+        assert post(server, "/api/start", {"path":"debate", "rehearse":True})[0] in (403, 422)
         assert not server.jobs.jobs
+    assert sorted(tmp_path.iterdir()) == before
 
 
 def test_stop_and_status_remain_responsive_during_startup(ui_team):
@@ -1353,3 +1364,75 @@ def test_a_run_and_the_wall_carry_the_digest(recorded_runs):
         assert one["digest"][1]["read"] == [3, 4] and one["digest"][1]["route"]["field"] == "winner"
         assert [c["access"] for c in one["digest"][1]["tools"]] == ["allowed", "retry"]
         assert get(server, "/picture.js")[0] == 200
+
+
+# --- teamrunner ui --follow-links (D183 (3), (10)) ------------------------------------
+
+def _linked_workspace(ui_team, tmp_path, monkeypatch):
+    """The workspace with one team whose member is shared from the workspace, and one link
+    out of the workspace; returns (the followable link, the one never followed)."""
+    from test_validate import link
+    monkeypatch.setenv("TEAMRUNNER_WORKSPACE", str(ui_team))
+    team = ui_team / "debate"
+    member = next(p for p in sorted(team.glob("*.md")) if p.name != "chair.md")
+    (ui_team / "shared").mkdir()
+    shared = ui_team / "shared" / member.name
+    member.rename(shared)
+    link(member, shared)
+    (tmp_path / "private.md").write_text("---\n---\nprivate\n", encoding="utf-8")
+    link(team / "private.md", tmp_path / "private.md")
+    return member, team / "private.md"
+
+
+def test_ui_follow_links_lists_the_links_and_follows_only_those(ui_team, tmp_path, monkeypatch, capsys):
+    from teamrunner import links
+    from teamrunner.ui import server as ui_server
+    followed, never = _linked_workspace(ui_team, tmp_path, monkeypatch)
+    seen = []
+    monkeypatch.setattr(ui_server, "serve", lambda folder: seen.append(links.current()) or 0)
+    assert main(["ui", "--follow-links"]) == 0  # no terminal: the list is printed and the page opens
+    printed = capsys.readouterr().out
+    assert f"{followed.resolve()}" in printed or str(followed) in printed
+    head, _, tail = printed.partition("not followed")
+    assert followed.name in head and str(never.name) in tail
+    assert "it leads outside your teamrunner workspace" in tail
+    [follow] = seen
+    assert {p.name for p in follow.only} == {followed.name}
+    assert links.current() is None  # only while the page is open
+
+
+def test_ui_follow_links_waits_for_enter_and_ctrl_c_stops(ui_team, tmp_path, monkeypatch):
+    import builtins
+    import sys
+    from teamrunner.ui import server as ui_server
+    _linked_workspace(ui_team, tmp_path, monkeypatch)
+    seen = []
+    monkeypatch.setattr(ui_server, "serve", lambda folder: seen.append(folder) or 0)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+
+    def stop(prompt=""):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(builtins, "input", stop)
+    assert main(["ui", "--follow-links"]) == 1 and seen == []
+    monkeypatch.setattr(builtins, "input", lambda prompt="": "")
+    assert main(["ui", "--follow-links"]) == 0 and len(seen) == 1
+
+
+def test_ui_follow_links_refuses_with_no_workspace(ui_team, capsys):
+    assert main(["ui", str(ui_team), "--follow-links"]) == 1
+    assert "teamrunner ui <folder> --remember" in capsys.readouterr().err
+
+
+def test_the_page_does_not_follow_a_link_made_after_it_opened(ui_team, tmp_path, monkeypatch):
+    from teamrunner.links import Follow, following
+    followed, _ = _linked_workspace(ui_team, tmp_path, monkeypatch)
+    (ui_team / "debate" / "private.md").unlink()
+    with following(Follow(only=frozenset())), running(ui_team) as server:  # listed nothing at start
+        status, result = post(server, "/api/validate", {"path": "debate", "offline": True})
+    assert status == 200 and not result["ok"]
+    [problem] = [p for p in result["problems"] if p["file"].endswith(followed.name)]
+    assert "restart" in problem["fix"]
+    with following(Follow(only=frozenset({followed.resolve().parent.parent / "debate" / followed.name}))), \
+            running(ui_team) as server:
+        status, result = post(server, "/api/validate", {"path": "debate", "offline": True})
+    assert status == 200 and result["ok"], result

@@ -50,6 +50,11 @@ class NotOurs(Exception):
 
 
 def _write(path: Path, text: str) -> str:
+    """Never through a link at `path` (review 2026-12-04, TS11): a new file beside it is moved
+    into place."""
+    from ..ids import write_beside
+    if path.is_symlink():
+        raise NotOurs(f"{path} is a link; TeamRunner does not write through it. Remove it and try again")
     if path.exists():
         old = path.read_text(encoding="utf-8", errors="replace")
         if MARK not in old[:2000]:
@@ -57,10 +62,10 @@ def _write(path: Path, text: str) -> str:
                           "move it aside, or add TeamRunner's instructions to it by hand")
         if old == text:
             return "already up to date"
-        path.write_text(text, encoding="utf-8")
+        write_beside(path, text, 0o644, newline=None)
         return "updated"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    write_beside(path, text, 0o644, newline=None)
     return "installed"
 
 

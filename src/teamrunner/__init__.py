@@ -13,9 +13,9 @@ https://github.com/teamrunner/teamrunner.
 
 import os as _os
 
-__version__ = "0.0.8"
+__version__ = "0.0.9"
 
 # LiteLLM fetches its price table from the internet on import unless told not to. TeamRunner
 # uses the table that came with the installed LiteLLM, so a run's prices depend only on what
-# is installed and on ~/.teamrunner/prices.yaml (D120). Set before LiteLLM is imported anywhere.
+# is installed and on the `price_overrides:` in ~/.teamrunner/settings.yaml (D120, D182). Set before LiteLLM is imported anywhere.
 _os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")

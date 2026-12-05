@@ -36,12 +36,12 @@ def test_new_and_ids_write_lf_and_keep_a_files_own_endings(tmp_path):
     assert all(b"\r\n" not in path.read_bytes() for path in written)  # LF on every system
     crlf = tmp_path / "crlf.md"
     crlf.write_bytes(b"---\r\ndescription: x\r\n---\r\nBody\r\n")
-    write_member_id(crlf, "agent")
+    write_member_id(crlf, "agent", within=tmp_path)
     data = crlf.read_bytes()
     assert data.count(b"\r\n") == data.count(b"\n") == 5  # the id line matches, nothing changed
     team = tmp_path / "team.yaml"
     team.write_bytes(b"name: t\r\ndescription: x")
-    write_team_id(team)
+    write_team_id(team, within=team.parent)
     assert team.read_bytes().count(b"\r\n") == team.read_bytes().count(b"\n") == 3
 
 
@@ -70,7 +70,7 @@ def test_the_new_command(tmp_path, capsys, monkeypatch):
     assert main(["new", "fresh"]) == 0
     assert "✓ fresh made · fresh — 0 members, round-robin" in capsys.readouterr().out
     assert main(["new", "copy", "--from", "nowhere"]) == 1
-    assert "the examples are demo, fact_checked, hiring_committee, multi_agent_debate" in capsys.readouterr().err
+    assert "the examples are connector_demo, demo, fact_checked, hiring_committee, multi_agent_debate" in capsys.readouterr().err
     assert main(["new", "debate", "--from", "fact_checked"]) == 0
     assert "✓ debate copied from fact_checked · debate — 6 members, chair.md, 2 toolkeepers" in capsys.readouterr().out
 
@@ -85,7 +85,7 @@ def test_new_typed_in_a_workspace_goes_in_teams(tmp_path, capsys, monkeypatch):
     assert main(["new", "./here"]) == 0 and (tmp_path / "here/team.yaml").exists()  # a path is used as written
 
 
-SHIPPED = ["demo", "fact_checked", "hiring_committee", "multi_agent_debate", "orchestrators_lite", "reference_check", "round_robin"]
+SHIPPED = ["connector_demo", "demo", "fact_checked", "hiring_committee", "multi_agent_debate", "orchestrators_lite", "reference_check", "round_robin"]
 
 
 def test_the_examples_ship():
@@ -192,7 +192,7 @@ def test_an_id_that_would_break_a_file_is_not_written(tmp_path):
     written = b'{"name": "t", "description": "x"}'
     team.write_bytes(written)
     with pytest.raises(IdNotWritten, match="add `id: …` as its first setting yourself"):
-        write_team_id(team)
+        write_team_id(team, within=team.parent)
     assert team.read_bytes() == written
     source = debate(tmp_path / "debate")
     (source / "team.yaml").write_text('{"name": "debate"}\n', encoding="utf-8")
@@ -256,3 +256,23 @@ def test_new_from_reads_files_a_windows_tool_saved_and_a_failed_copy_leaves_noth
         with pytest.raises(NewError, match="for.md in source is not UTF-8 text"):
             copy_from(source, tmp_path / "second")
         assert not (tmp_path / "second").exists()
+
+
+def test_new_from_copies_nothing_through_a_link_out(tmp_path):
+    """A sent team's `04_context.md -> ~/.netrc` became a real file of the copy (review
+    2026-12-04, S10); now `new --from` stops and lists the link, and nothing is made."""
+    import os
+    import pytest
+    from teamrunner.new import NewError, copy_from
+    sent = tmp_path / "sent"
+    sent.mkdir()
+    (sent / "team.yaml").write_text("name: sent\n", encoding="utf-8")
+    private = tmp_path / ".netrc"
+    private.write_text("machine x password y\n", encoding="utf-8")
+    try:
+        os.symlink(private, sent / "04_context.md")
+    except OSError:
+        pytest.skip("this system does not let the test make a link")
+    with pytest.raises(NewError, match="04_context.md") as error:
+        copy_from(sent, tmp_path / "mine")
+    assert "teamrunner gather" in str(error.value) and not (tmp_path / "mine").exists()

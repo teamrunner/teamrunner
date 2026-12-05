@@ -1,14 +1,42 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 Kumar Muthuraman
 "use strict";
-mermaid.initialize({startOnLoad:false,securityLevel:"strict",theme:"neutral",htmlLabels:false,flowchart:{useMaxWidth:false},maxTextSize:200000});
+mermaid.initialize({startOnLoad:false,securityLevel:"strict",theme:"neutral",layout:"elk",htmlLabels:false,flowchart:{useMaxWidth:false},maxTextSize:200000});
 let diagramQueue=Promise.resolve(), diagramNumber=0;
+// Which way diagrams run (D182): `down` or `across`, kept in ~/.teamrunner/settings.yaml so the
+// CLI draws them the same way. The server writes the text that way; a toggle redraws what is shown.
+let diagramWay="down";
+function turned(source) {
+  const [whole,block]=diagramWay==="across"?["LR","LR"]:["TD","TB"];
+  return source.replace(/^flowchart (TD|LR)$/m,`flowchart ${whole}`).replace(/^(\s*)direction (TB|LR)$/gm,`$1direction ${block}`);
+}
+function wayToggle() {
+  const group=node("span",undefined,"way-toggle"); group.setAttribute("role","group"); group.setAttribute("aria-label","Flow direction");
+  group.append(node("span","Flow:","way-label"));
+  const kept=" (kept in ~/.teamrunner/settings.yaml as diagrams: {way}, so teamrunner explain draws it the same way)";
+  for(const [way,arrow,words] of [["down","↓","Draw top to bottom"],["across","→","Draw left to right"]]) {
+    const button=node("button",arrow); button.type="button"; button.dataset.way=way; button.setAttribute("aria-pressed",String(diagramWay===way));
+    button.setAttribute("aria-label",words); button.title=words+kept.replace("{way}",way);
+    button.addEventListener("click",async()=>{
+      if(diagramWay===way) return;
+      try { diagramWay=(await api("/api/diagrams",{direction:way})).diagrams; }
+      catch(error) {  // said where the switch is, not on the Files tab's hidden line (review TB23)
+        const near=button.closest(".workspace")?.querySelector("[role=status][aria-live]");
+        if(near) near.textContent=error.message; else notice(error.message);
+        return; }
+      for(const b of document.querySelectorAll(".way-toggle button")) b.setAttribute("aria-pressed",String(b.dataset.way===diagramWay));
+      for(const c of document.querySelectorAll("[data-source]")) drawDiagram(c,c.dataset.source);
+    }); group.append(button);
+  } return group;
+}
+byId("refresh-flow").after(wayToggle());  // the Flow tab's; run paths get their own beside each diagram
 function drawDiagram(container,source) {
+  if(source) {container.dataset.source=source; source=turned(source);}
   const request=String(++diagramNumber); container.dataset.diagram=request;
   container.replaceChildren(node("p","Drawing flow…"));
   diagramQueue=diagramQueue.then(async()=>{
     if(container.dataset.diagram!==request) return;
-    if(!source || source.trim()==="flowchart TD") {container.replaceChildren(node("p","No flow steps were recorded.")); return;}
+    if(!source || /^flowchart (TD|LR)$/.test(source.trim())) {container.replaceChildren(node("p","No flow steps were recorded.")); return;}
     try {
       const result=await mermaid.render("flow"+request,source);
       const svg=DOMPurify.sanitize(result.svg,{USE_PROFILES:{svg:true,svgFilters:true},FORBID_TAGS:["foreignObject","script","image","a","use"],RETURN_DOM_FRAGMENT:true});
@@ -18,7 +46,7 @@ function drawDiagram(container,source) {
 }
 function renderPath(container,data) {
   container.replaceChildren(node("p",data.note,"message-meta"));
-  const diagram=node("div",undefined,"flow-diagram"); container.append(diagram); drawDiagram(diagram,data.mermaid);
+  const diagram=node("div",undefined,"flow-diagram"); container.append(wayToggle(),diagram); drawDiagram(diagram,data.mermaid);
   const labels=new Map(data.graph.nodes.map(n=>[n.id,n.label])),table=node("table"),head=node("tr");
   for(const name of ["From","To","Route","Times"]) head.append(node("th",name)); table.append(head);
   for(const edge of data.graph.edges) {const row=node("tr"); for(const value of [labels.get(edge.source),labels.get(edge.target),(edge.labels||[]).join(" / "),String(edge.count)]) row.append(node("td",value)); table.append(row);}

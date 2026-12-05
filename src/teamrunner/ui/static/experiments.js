@@ -44,8 +44,12 @@ async function loadExperiments() {
     byId("experiments-table").hidden = !result.experiments.length;
     for (const exp of result.experiments) {
       const row = node("tr"), open = node("button", exp.name); open.type = "button";
-      open.addEventListener("click", () => openExperiment(exp.path));
       const name = node("td"); name.append(open);
+      open.addEventListener("click", () => {
+        // Opening can take a few seconds (the first cost lookup); say so on the row that was clicked.
+        if (!name.querySelector(".exp-opening")) name.append(node("span", "opening…", "run-label exp-opening"));
+        openExperiment(exp.path).finally(() => name.querySelector(".exp-opening")?.remove());
+      });
       if (exp.problem) name.append(node("span", exp.problem, "run-label"));
       if (experimentJobs[exp.path] && !experimentJobs[exp.path].done) name.append(node("span", experimentJobs[exp.path].rehearse ? "● rehearsing" : "● running", "run-label exp-running"));
       row.append(name, node("td", exp.path), node("td", exp.conditions ?? "—"),

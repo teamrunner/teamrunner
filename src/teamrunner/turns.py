@@ -247,7 +247,7 @@ class Members:
         request = request_for(member, self.inputs, self.minutes, turn.step.stage,
                               must.name if must else None)
         offered = self.desk.open_to(member.name)
-        tools = [self.desk.tool_definition(t) for t in offered] or None
+        tools = [self.desk.tool_definition(t, member.name) for t in offered] or None
         # A turn that ends with a request to a toolkeeper step gives no typed outputs:
         # its answer is the request (D85).
         fields = {} if must else member.output

@@ -150,7 +150,8 @@ def detail(root: Path, written: str) -> dict:
                           for name, e in c["typical"].items()],
         "unpriced": c["unpriced"], "prices": str(prices.shown), "no_max_tokens": litellm_max_lines(exp)}
 
-    warnings: list[str] = []
+    warnings: list[str] = [f"{prices.shown}: {p} The estimate uses list prices, and a real run will not start "
+                           "until this is fixed." for p in prices.problems]  # review 2026-12-04, TB16
     records = experiment_records(exp)
     study = Study(exp, records, None)
     filled, redo = ({}, {}) if study.changed else study.slots()

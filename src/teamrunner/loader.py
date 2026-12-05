@@ -9,6 +9,7 @@ and `on` stay strings (D21), and no tag ever constructs an object.
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 from dataclasses import dataclass, field
@@ -150,7 +151,7 @@ class Package:
     team: Team  # the team that was asked for (the package top or a subteam)
     top_team: Team
     models: dict[str, Doc]  # profile filename -> its doc
-    links_outside: list[tuple[Path, Path]]  # (link, where it points)
+    links_outside: list[tuple[Path, Path]]  # (link, where it points): the ones followed (D183)
     has_tools_dir: bool
 
 
@@ -159,12 +160,23 @@ def member_name(path: Path) -> str:
     return re.sub(r"^[0-9_]+", "", path.stem)
 
 
-def find_top(folder: Path) -> Path:
-    """Walk up while the parent folder is a team too (D69)."""
-    folder = folder.resolve()
+def _walk_up(folder: Path) -> Path:
     while (folder.parent / TEAM_FILE).is_file() and folder.parent != folder:
         folder = folder.parent
     return folder
+
+
+def find_top(folder: Path) -> Path:
+    """Walk up while the parent folder is a team too (D69).
+
+    A subteam that is itself a link out of its package is reached through the package, as
+    written: its top is the package's, so the link counts as one that leaves it (D183).
+    Otherwise the folder is walked up where it really is."""
+    written = _walk_up(Path(os.path.abspath(folder))).resolve()
+    real = Path(folder).resolve()
+    if not real.is_relative_to(written):
+        return written
+    return _walk_up(real)
 
 
 def read_file(path: Path, problems: Problems) -> str | None:
@@ -244,21 +256,41 @@ def read_member(path: Path, problems: Problems) -> Member | None:
     return Member(path, member_name(path), doc, body, body_line)
 
 
-def read_team(folder: Path, problems: Problems, is_top: bool, above: frozenset = frozenset()) -> Team:
-    doc = read_yaml(folder / TEAM_FILE, problems)
+def _skipped(path: Path, skip: frozenset) -> bool:
+    """`path` is one of the refused links in `skip`, by the disk's own idea of sameness: on a disk
+    that ignores case, `team.yaml` opens the link listed as `Team.yaml` (review of the fixes, PS5)."""
+    if path in skip:
+        return True
+    try:
+        mine = os.lstat(path)
+    except OSError:
+        return False
+    for other in skip:
+        try:
+            if os.path.samestat(mine, os.lstat(other)):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def read_team(folder: Path, problems: Problems, is_top: bool, above: frozenset = frozenset(),
+              skip: frozenset = frozenset()) -> Team:
+    # A team.yaml that is a refused link is not read either (review 2026-12-04, TS10).
+    doc = None if _skipped(folder / TEAM_FILE, skip) else read_yaml(folder / TEAM_FILE, problems)
     team = Team(folder, doc)
     above = above | {folder.resolve()}
     for entry in sorted(folder.iterdir()):
         name = entry.name
-        if name.startswith(".") or (is_top and name in (TOOLS_DIR, MODELS_DIR, RUNS_DIR)):
-            continue
+        if name.startswith(".") or (is_top and name in (TOOLS_DIR, MODELS_DIR, RUNS_DIR)) or entry in skip:
+            continue  # a link out of the package that is not followed is not read (D183)
         if entry.is_dir():
             if (entry / TEAM_FILE).is_file():
                 if entry.resolve() in above:  # a link back up: followed, it never ends (NC7)
                     problems.error(entry, "this is a link to a folder this team is inside, so the team "
                                    "would contain itself", fix="remove the link")
                 else:
-                    team.subteams.append(read_team(entry, problems, is_top=False, above=above))
+                    team.subteams.append(read_team(entry, problems, is_top=False, above=above, skip=skip))
             continue
         if name == CHAIR_FILE:
             team.chair = entry
@@ -280,20 +312,6 @@ def read_team(folder: Path, problems: Problems, is_top: bool, above: frozenset =
     return team
 
 
-def _links_outside(top: Path) -> list[tuple[Path, Path]]:
-    found = []
-    resolved_top = top.resolve()
-    for path in sorted(top.rglob("*")):
-        inside = path.relative_to(top).parts
-        if inside[0] == RUNS_DIR or any(p.startswith(".") for p in inside[:-1]):
-            continue
-        if path.is_symlink():
-            target = path.resolve()
-            if not target.is_relative_to(resolved_top):
-                found.append((path, target))
-    return found
-
-
 def _find_team(team: Team, folder: Path) -> Team | None:
     if team.folder.resolve() == folder:
         return team
@@ -304,15 +322,20 @@ def _find_team(team: Team, folder: Path) -> Team | None:
     return None
 
 
-def load_package(folder: Path, problems: Problems) -> Package:
-    """Load the package holding `folder`, which must be a team folder."""
-    folder = folder.resolve()
+def load_package(folder: Path, problems: Problems, skip: frozenset = frozenset(),
+                 followed: list[tuple[Path, Path]] | None = None) -> Package:
+    """Load the package holding `folder`, which must be a team folder. The links in `skip`
+    lead out of the package and are not followed, so nothing is read through them (D183);
+    `followed` are the ones that are."""
     top = find_top(folder)
-    top_team = read_team(top, problems, is_top=True)
+    folder = folder.resolve()
+    top_team = read_team(top, problems, is_top=True, skip=skip)
     models = {}
     models_dir = top / MODELS_DIR
-    if models_dir.is_dir():
+    if models_dir.is_dir() and not _skipped(models_dir, skip):
         for path in sorted(models_dir.glob("*.yaml")):
+            if path in skip:
+                continue
             doc = read_yaml(path, problems)
             if doc is not None:
                 models[path.name] = doc
@@ -321,6 +344,6 @@ def load_package(folder: Path, problems: Problems) -> Package:
         team=_find_team(top_team, folder) or top_team,
         top_team=top_team,
         models=models,
-        links_outside=_links_outside(top),
+        links_outside=list(followed or []),
         has_tools_dir=(top / TOOLS_DIR).is_dir(),
     )

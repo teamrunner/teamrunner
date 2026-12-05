@@ -63,7 +63,25 @@ def read_task_file(path: Path) -> dict:
     if empty:  # `topic:` with nothing after it reached the prompt as the word null
         raise InputError(f"{path}: `{empty[0]}:` has no value; write one after the colon, "
                          "or `\"\"` for an empty one")
+    odd = [str(name) for name, value in data["inputs"].items() if _odd(value)]
+    if odd:  # `!!binary` reached a prompt as b'…'; `.inf` wrote Infinity into record.json (review 2026-12-04, NC3)
+        raise InputError(f"{path}: `{odd[0]}:` is not text or a plain number; "
+                         "put the value in quotes to give it as text")
     return plain(data["inputs"])
+
+
+def _odd(value) -> bool:
+    """A value no prompt or record can hold as written: bytes, or a number with no end."""
+    import math
+    if isinstance(value, (bytes, bytearray)):
+        return True
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        return any(_odd(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_odd(v) for v in value)
+    return False
 
 
 def _not_an_input(team: ir.Team, who: str, name: str) -> InputError:

@@ -15,15 +15,16 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import links
 from . import vocabulary as V
 from .flow import Cast, check_flow, parse_flow, round_robin
-from .ids import write_member_id, write_team_id
+from .ids import inside, write_member_id, write_team_id
 from .ir import Flow, model_list, output_fields
-from .loader import (CHAIR_FILE, MODELS_DIR, TEAM_FILE, Member, Package, Team, read_file,
+from .loader import (CHAIR_FILE, MODELS_DIR, TEAM_FILE, Member, Package, Team, find_top, read_file,
                      load_package, member_name, read_yaml, split_frontmatter)
 from .problems import Problems
 from .schema_check import check_schema
-from .tool_registry import TOOLS, guardrails_of
+from .tool_registry import TOOLS, guardrails_of, is_connection_tool
 
 PLACEHOLDER = re.compile(r"\{\{\s*([^}]*?)\s*\}\}")
 WORD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -35,6 +36,17 @@ SECRET = re.compile(
     r"|tvly-[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{30,}|gsk_[A-Za-z0-9]{40,}|xai-[A-Za-z0-9]{40,}"
     r"|BSA[A-Za-z0-9_-]{20,})"
 )
+# A private key's first line, as ssh-keygen and openssl write it (D183 (11)).
+PRIVATE_KEY = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+
+
+def key_lines(text: str):
+    """(line number, what was found) for every line that looks like it holds a key."""
+    for number, line in enumerate(text.splitlines(), 1):
+        for hit in SECRET.finditer(line):
+            yield number, hit.group(0)
+        if PRIVATE_KEY.search(line):
+            yield number, "-----BEGIN … PRIVATE KEY-----"
 
 
 @dataclass
@@ -50,33 +62,45 @@ class Report:
     models: dict[Path, ModelChoice] = field(default_factory=dict)
     flow: Flow | None = None  # the validated team's flow, checked
     ids_added: list[tuple[Path, str]] = field(default_factory=list)
+    links_followed: list[tuple[Path, Path]] = field(default_factory=list)  # with --follow-links (D183)
 
     @property
     def ok(self) -> bool:
         return not self.problems.errors
 
 
-def validate(folder: Path, write_ids: bool = False) -> Report:
+def validate(folder: Path, write_ids: bool = False, follow=links._UNSET) -> Report:
     """Check the team in `folder`. With `write_ids`, first give every file of
-    the team that lacks an id one (D64), then check the files as written."""
+    the team that lacks an id one (D64), then check the files as written.
+
+    Before any file is read, the package is looked through for links that leave it
+    (D183): one not followed is an error, nothing is read through it, and no id is
+    written anywhere. `follow` is `--follow-links` (a `links.Follow`), by default what
+    the command was given."""
     problems = Problems()
     folder = Path(folder)
     if not (folder / TEAM_FILE).is_file():
         raise NotATeam(folder)
-    package = load_package(folder, problems)
-    added, failed = _add_ids(package.team) if write_ids else ([], [])
+    found = links.check(find_top(folder), follow)
+    package = load_package(folder, problems, found.skip, found.followed)
+    added, failed = _add_ids(package) if write_ids and not found.refused else ([], [])
     if added:
         problems = Problems()
-        package = load_package(folder, problems)  # line numbers as the files now stand
+        package = load_package(folder, problems, found.skip, found.followed)  # line numbers as the files now stand
     for path, error in failed:
         problems.warning(path, f"could not write an id into this file: {error}")
-    report = Report(package, problems, ids_added=added)
-    _check_package(package, problems)
+    for r in found.refused:
+        problems.error(r.link, f"this is a link to {r.target}, outside the package; {r.why}", fix=r.fix)
+    report = Report(package, problems, ids_added=added, links_followed=found.followed)
+    _check_package(package, problems, found.skip)
     _check_team(package.team, package, report)
     return report
 
 
-def _add_ids(team: Team):
+def _add_ids(package: Package):
+    """Ids for the team's files that lack one, only in files really inside the package:
+    a shared file reached through a link keeps the id it has, or none (D183 (6))."""
+    team, top = package.team, package.top
     added, failed = [], []
     targets = []
     if team.doc is not None and "id" not in team.doc.data:
@@ -86,8 +110,10 @@ def _add_ids(team: Team):
             what = "toolkeeper" if m.kind == "toolkeeper" else "agent"
             targets.append((m.path, write_member_id, (what,)))
     for path, write, args in targets:
+        if not inside(path, top):
+            continue  # the D94 warning says it has no id while it is shared
         try:
-            added.append((path, write(path, *args)))
+            added.append((path, write(path, *args, within=top)))
         except OSError as e:
             failed.append((path, e.strerror or str(e)))
     return added, failed
@@ -101,11 +127,27 @@ class NotATeam(Exception):
 
 # --- the package as a whole ------------------------------------------------
 
-def _check_package(package: Package, problems: Problems) -> None:
+def _team_files(team: Team):
+    """(path, has an id) for a team's own file and its members', subteams included."""
+    if team.doc is not None:
+        yield team.doc.path, "id" in team.doc.data
+    for m in team.members:
+        yield m.path, "id" in m.front.data
+    for sub in team.subteams:
+        yield from _team_files(sub)
+
+
+def _check_package(package: Package, problems: Problems, not_followed: frozenset = frozenset()) -> None:
+    bare = [path for path, has_id in _team_files(package.top_team) if not has_id]
     for link, target in package.links_outside:
-        problems.warning(link, f"this is a link to {target}, outside the package; "
-                         "the package will break if it is copied as it is",
-                         fix="run `teamrunner gather` to replace it with a real copy")
+        message = (f"this is a link to {target}, outside the package, followed because of --follow-links; "
+                   "the package will break if it is copied as it is")
+        shared = [p for p in bare if p == link or p.is_relative_to(link)]
+        if shared:
+            names = ", ".join(p.relative_to(link.parent).as_posix() for p in shared)
+            message += (f". {names} {'has' if len(shared) == 1 else 'have'} no id while shared: `teamrunner "
+                        "gather` makes it the package's own copy, which then gets its own id")
+        problems.warning(link, message, fix="run `teamrunner gather` to replace it with a real copy")
     if package.has_tools_dir:
         problems.error(package.top / "tools", f"a package's own tools {V.LATER}",
                        fix="for now toolkeepers use the built-in tools: "
@@ -115,19 +157,23 @@ def _check_package(package: Package, problems: Problems) -> None:
                         V.check_words(doc, V.MODEL_PROFILE, problems, "a model profile")):
             _check_provider(doc.path, doc.data.get("name"), doc.line("name"), problems)
         V.check_params(doc.path, doc.data.get("params"), problems, lambda key, doc=doc: doc.line("params", key))
-    _scan_secrets(package.top, problems)
+    _scan_secrets(package.top, problems, not_followed=not_followed)
 
 
 # Text a package or an experiment may hold, where a key could be pasted by mistake.
 SCANNED = (".md", ".yaml", ".yml", ".json", ".txt", ".csv", ".tsv", ".py", ".toml", ".ini", ".cfg")
 
 
-def _scan_secrets(top: Path, problems: Problems, skip: tuple[str, ...] = ("runs",)) -> None:
+def _scan_secrets(top: Path, problems: Problems, skip: tuple[str, ...] = ("runs",),
+                  not_followed: frozenset = frozenset()) -> None:
     """Every text file in `top` but `skip`ped folders and hidden ones (a package .env is the
-    run's business, D99): a key in a file that is shared goes with it."""
+    run's business, D99): a key in a file that is shared goes with it. A link out of the
+    package that is not followed is not read (D183)."""
     for path in sorted(top.rglob("*")):
         inside = path.relative_to(top).parts
         if inside[0] in skip or any(p.startswith(".") for p in inside):
+            continue
+        if any(path == link or path.is_relative_to(link) for link in not_followed):
             continue
         if not path.is_file() or path.suffix.lower() not in SCANNED:
             continue
@@ -135,12 +181,12 @@ def _scan_secrets(top: Path, problems: Problems, skip: tuple[str, ...] = ("runs"
             content = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue  # a member or setting file that cannot be read is reported where it is read
-        for number, text in enumerate(content.splitlines(), 1):
-            for hit in SECRET.finditer(text):
-                key = hit.group(0)
-                problems.error(path, "this looks like an API key, and a package is meant to be shared",
-                               line=number, value=key[:6] + "…",
-                               fix="remove it; keys live in ~/.teamrunner/.env")
+        for number, key in key_lines(content):
+            private = key.startswith("-----")
+            problems.error(path, f"this looks like {'a private key' if private else 'an API key'}, "
+                           "and a package is meant to be shared",
+                           line=number, value=key if private else key[:6] + "…",
+                           fix="remove it" if private else "remove it; keys live in ~/.teamrunner/.env")
 
 
 def _check_provider(path, model, line, problems) -> None:
@@ -156,7 +202,7 @@ def _check_provider(path, model, line, problems) -> None:
         problems.error(path, f"`{provider}` is not a model provider TeamRunner knows",
                        line=line, value=model,
                        fix=f"did you mean `{hint}/…`?" if hint else
-                       "write the model as `provider/name`, such as `openai/gpt-5`")
+                       "write the model as `provider/name`, such as `openai/gpt-6-luna`")
 
 
 # --- a team --------------------------------------------------------------------
@@ -234,7 +280,9 @@ def _cast(team: Team) -> Cast:
 # later (review 2026-11-16, C5).
 _WHOLE = ("calls_per_turn", "calls_per_run", "max_results", "max_chars")
 _FLAGS = ("network", "keep_results", "reply_only")
-_LISTS = ("domains", "paths", "types")
+_LISTS = ("domains", "paths", "types", "arguments")
+_LIST_EXAMPLES = {"domains": "[example.org, example.com]", "paths": "[data]", "types": "[pdf]",
+                  "arguments": "[to, subject, body]"}
 _WORDS = ("mailbox", "only_input")
 
 
@@ -246,10 +294,23 @@ def _guardrail_value(name: str, value) -> str | None:
         return "a number of seconds, more than 0"
     if name in _FLAGS and not isinstance(value, bool):
         return "`true` or `false`"
-    if name in _LISTS and not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
-        return "a list, such as `[example.org, example.com]`"
+    if name == "arguments" and not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
+        # the other lists are built-in tools' guardrails, which the schema checks, item by item (ND8)
+        return f"a list, such as `{_LIST_EXAMPLES[name]}`"  # each its own (review 2026-12-04, TD4)
     if name in _WORDS and not isinstance(value, str):
         return "one name, not a list"
+    if name == "timezone":
+        from .builtin_tools import zone_data_missing, zone_of
+        if not isinstance(value, str) or zone_of(value) is None:
+            if isinstance(value, str) and zone_data_missing():
+                return ("a time zone by its name, but this computer's Python has no time zone data; "
+                        "update TeamRunner (`teamrunner --update`), which brings it")
+            return "a time zone by its name, such as `America/Chicago` or `Europe/London`"
+    if name == "fixed":
+        from datetime import timezone
+        from .builtin_tools import fixed_moment
+        if isinstance(value, bool) or fixed_moment(value, timezone.utc) is None:
+            return "a date and time, such as `2026-11-09T08:30`"
     return None
 
 
@@ -433,12 +494,23 @@ def _check_toolkeeper(member: Member, words, by_name, problems: Problems) -> Non
                        fix="split this file into one toolkeeper per tool")
         return
     tool = next(iter(tools))
-    if tool not in TOOLS:
+    if not isinstance(tool, str):  # `5:`, `true:`, `null:`, a date (review 2026-12-04, TB18)
+        problems.error(member.path, "the tool under `tools:` is named by a number, date or list, not a word", line=doc.line("tools"),
+                       fix="name a tool, such as `web_search_brave`, or a connection's, such as `gmail.search_threads`")
+        return
+    from .builtin_tools import LATER_TOOLS
+    if tool in LATER_TOOLS:  # D184: the rest of about_now's family
+        problems.error(member.path, f"`{tool}` ({LATER_TOOLS[tool]}) {V.LATER}",
+                       line=doc.line("tools", tool), value=tool,
+                       fix="for the date and time, use `about_now`")
+        return
+    if tool not in TOOLS and not is_connection_tool(tool):
         hint = V.suggest(tool, TOOLS)
-        problems.error(member.path, f"`{tool}` is not a built-in tool",
+        problems.error(member.path, f"`{tool}` is not a built-in tool, nor a connection's tool",
                        line=doc.line("tools", tool), value=tool,
                        fix=f"did you mean `{hint}`?" if hint else
-                       "the built-in tools are " + ", ".join(f"`{t}`" for t in TOOLS))
+                       "the built-in tools are " + ", ".join(f"`{t}`" for t in TOOLS)
+                       + "; a connection's tool is written `connection.tool`, such as `gmail.search_threads`")
         return
     allowed = guardrails_of(tool)
 
@@ -509,7 +581,12 @@ def _check_inputs(team: Team, words, problems: Problems) -> None:
     defaults = doc.data.get("default_inputs") if doc and "default_inputs" in words else None
     defaults = defaults if isinstance(defaults, dict) else {}
 
-    for name in defaults:
+    from .inputs import _odd
+    for name, value in defaults.items():
+        if _odd(value):  # `!!binary`, `.inf` (review 2026-12-04, NC3)
+            problems.error(team_file, f"the default for `{name}` is not text or a plain number",
+                           line=doc.line("default_inputs", name), value=str(name),
+                           fix="put the value in quotes to give it as text")
         if name not in used:
             hint = V.suggest(str(name), used)
             problems.warning(team_file, f"no prompt uses the input `{name}`",

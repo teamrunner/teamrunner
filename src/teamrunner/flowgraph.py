@@ -100,6 +100,13 @@ def counted_graph(graph, path):
             "edges":[{**e,"count":counts.get((e["source"],e["target"]),0)} for e in graph["edges"]]}
 
 
+def flowchart_way() -> tuple[str, str]:
+    """Mermaid's words for the person's `diagrams:` setting (D182): the whole picture and its
+    blocks the same way, never a mix. `down` → ("TD", "TB"); `across` → ("LR", "LR")."""
+    from .settings import diagram_direction
+    return ("LR", "LR") if diagram_direction() == "across" else ("TD", "TB")
+
+
 def mermaid_graph(graph, counts=True):
     """Generate diagram text from data, never concatenate recorded Mermaid code."""
     nodes = graph.get("nodes")
@@ -115,7 +122,7 @@ def mermaid_graph(graph, counts=True):
         raise ValueError('Invalid recorded flow arrows.')
     def label(value):
         return html.escape(str(value)[:400], quote=True).replace("\n"," ").replace("\r"," ")
-    lines = ["flowchart TD"]
+    lines = [f"flowchart {flowchart_way()[0]}"]
     for item in nodes:
         id, text, kind = mapping[item["id"]],label(item.get("label","step")),item.get("kind")
         if kind in ("entry","end","stop"):

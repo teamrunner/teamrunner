@@ -635,3 +635,33 @@ def test_a_condition_that_changes_nothing_and_odd_settings_are_said(tmp_path):
                          "`7` under `change:` should be a member")]:
         e = build(read_experiment(experiment(tmp_path / str(len(said)), front, VARIANTS)))
         assert said in messages(e), (said, messages(e))
+
+
+def test_the_copy_keeps_a_relative_link_whatever_the_current_folder(tmp_path, monkeypatch):
+    """A member that is a relative link was dropped from a condition's copy unless the command
+    was typed inside the team (review 2026-12-04, TB1); a folder reached twice counts twice in
+    both the copy and the hash, so nothing reads as changed (NE17)."""
+    import os
+    from teamrunner.experiment import canonical_files, copy_package
+    team = tmp_path / "team"
+    (team / "common").mkdir(parents=True)
+    (team / "common" / "judge.md").write_text("---\nmodel: x\n---\nJudge.\n", encoding="utf-8")
+    (team / "data").mkdir()
+    (team / "data" / "a.txt").write_text("a\n", encoding="utf-8")
+    try:
+        os.symlink(os.path.join("common", "judge.md"), team / "03_judge.md")  # Windows needs backslashes in a link
+        os.symlink("data", team / "data2", target_is_directory=True)
+        os.symlink("..", team / "data" / "up", target_is_directory=True)
+        os.symlink("/nowhere/at/all", team / "gone.md")
+        os.symlink(os.path.join("..", "outside"), team / ".gitignore")
+    except OSError:
+        pytest.skip("this system does not let the test make a link")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    copy = tmp_path / "copy"
+    copy_package(team, copy)
+    assert (copy / "03_judge.md").read_text(encoding="utf-8").endswith("Judge.\n")
+    assert (copy / "data2" / "a.txt").is_file() and not (copy / "data" / "up").exists()
+    assert not (copy / "gone.md").exists() and not (copy / ".gitignore").exists()
+    assert canonical_files(team) == canonical_files(copy)

@@ -111,8 +111,9 @@ try {
 // memory), so it cannot change the cached Pyodide that later runs load, and no
 // environment, and no network: with `network: true`, its fetch() asks TeamRunner.
 // "import" is its own permission: left alone, Deno lets code import modules from six
-// internet hosts whatever "net" says (review 2026-11-21, NS4). It is also denied on the
-// command line, so a Worker the code starts cannot have it either.
+// internet hosts whatever "net" says (review 2026-11-21, NS4). This revoke loop is what
+// closes it: asked with a port, Deno still grants the import until it is revoked here
+// (review 2026-12-04). It is also denied on the command line, as a second line.
 for (const name of ["read", "write", "env", "net", "import"]) {
   await Deno.permissions.revoke({ name });
 }

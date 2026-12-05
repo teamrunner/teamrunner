@@ -81,6 +81,7 @@ class Check:
     problems: list[Problem] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     backups: list[dict] = field(default_factory=list)  # members on a later choice, and why (D135)
+    connection_tools: dict = field(default_factory=dict)  # a connection's tool -> its description and schema
 
     @property
     def ok(self) -> bool:
@@ -336,17 +337,91 @@ def rehearsal_check(team: ir.Team) -> Check:
     check = Check()
     check.models = [{"model": model, "members": who, "available": None, "retires_on": None}
                     for model, who in _models(team).items()]
-    _check_tools(team, Keys(), check)
+    _check_tools(team, Keys(), check, rehearsal=True)
     return check
 
 
-def _check_tools(team: ir.Team, keys: Keys, check: Check) -> None:
+def _run_now(coroutine):
+    """Run a coroutine to its end from code that is not async, even inside a running loop."""
+    import asyncio
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coroutine)
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        return pool.submit(asyncio.run, coroutine).result()
+
+
+def _check_connection_tool(keeper: ir.Member, users: list[str], keys: Keys, check: Check,
+                           rehearsal: bool) -> None:
+    """A connection's tool (D171): connected on this computer, signed in, the server has
+    the tool, and `arguments:` names only arguments it takes and every one it needs (D180).
+    A rehearsal calls no tool, so it needs no sign-in, and a server it cannot reach is a warning."""
+    from .connections import ConnectionProblem, list_tools, read_connections, signed_in, split_tool
+    name, tool = split_tool(keeper.tool)
+    try:
+        found = read_connections().get(name)
+    except ConnectionProblem as e:
+        check.problems.append(Problem(keeper.tool, users, str(e), "fix the file, or remove it and connect again"))
+        return
+    if found is None:
+        check.problems.append(Problem(
+            keeper.tool, users, f"{keeper.name} holds `{keeper.tool}`, but `{name}` is not connected on this computer",
+            f"connect {name} in the browser page's Connections panel, or run `teamrunner connect {name}`"))
+        return
+    check.tools[-1]["connection"] = {"name": name, "url": found.url}
+    signed = signed_in(found)
+    if not signed and not rehearsal:
+        check.problems.append(Problem(
+            keeper.tool, users, f"{keeper.name} holds `{keeper.tool}`, but you are not signed in to {found.title}",
+            f"sign in from the Connections panel, or run `teamrunner connect {name}`"))
+        return
+    try:
+        offered = _run_now(list_tools(found, keys.values, signed=signed))
+    except ConnectionProblem as e:
+        if rehearsal:
+            check.warnings.append(f"{e}; the rehearsal offers {keeper.name} with no known arguments")
+        else:
+            check.problems.append(Problem(keeper.tool, users, str(e), "check your connection, or sign in again"))
+        return
+    if tool not in offered:
+        check.problems.append(Problem(
+            keeper.tool, users, f"{found.title} has no tool `{tool}`",
+            "its tools are " + ", ".join(f"`{t}`" for t in sorted(offered))))
+        return
+    schema = offered[tool].get("inputSchema") or {}
+    takes = set((schema.get("properties") or {}))
+    said = set()  # each access entry inherits the base list: each list is checked once (review 2026-12-04, TB20)
+    for terms in [keeper.base, *keeper.access.values(), keeper.others]:
+        allowed = terms.guardrails.get("arguments") if terms else None
+        if allowed is None or tuple(sorted(map(str, allowed))) in said:
+            continue
+        said.add(tuple(sorted(map(str, allowed))))
+        unknown = sorted(set(allowed) - takes)
+        if unknown:
+            check.problems.append(Problem(
+                keeper.tool, users, f"`{tool}` takes no " + ", ".join(f"`{a}`" for a in unknown),
+                "it takes " + ", ".join(f"`{a}`" for a in sorted(takes))))
+        needed = sorted(set(schema.get("required") or []) - set(allowed))
+        if needed:
+            check.problems.append(Problem(
+                keeper.tool, users, f"`{tool}` needs " + ", ".join(f"`{a}`" for a in needed)
+                + ", which `arguments:` leaves out", "add it to `arguments:`"))
+    check.connection_tools[keeper.tool] = offered[tool]
+
+
+def _check_tools(team: ir.Team, keys: Keys, check: Check, rehearsal: bool = False) -> None:
     from .builtin_tools import NOT_BUILT, TOOL_KEYS
+    from .tool_registry import is_connection_tool
     for keeper in team.members.values():
         if keeper.kind != "toolkeeper":
             continue
         check.tools.append({"toolkeeper": keeper.name, "tool": keeper.tool})
         users = sorted(set(keeper.access) | ({"others"} if keeper.others else set()))
+        if is_connection_tool(keeper.tool):
+            _check_connection_tool(keeper, users, keys, check, rehearsal)
+            continue
         key_name = TOOL_KEYS.get(keeper.tool)
         if key_name in keys.missing:
             check.problems.append(Problem(

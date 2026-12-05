@@ -20,6 +20,8 @@ from .builtin_tools import LIST_PRICES, TOOLS, Answer, Context, Refused
 from .events import Log
 from .prices import tool_price
 from .rehearsal import pretend_tool
+from .tool_registry import is_connection_tool
+from .connections import ConnectionProblem, only_arguments
 
 DEFAULT_TIMEOUT = 60  # seconds, when a toolkeeper writes no `timeout`
 
@@ -50,15 +52,24 @@ class Desk:
         return [m for m in self.team.members.values()
                 if m.kind == "toolkeeper" and m.terms_for(member) is not None]
 
-    def tool_definition(self, toolkeeper: ir.Member) -> dict:
+    def tool_definition(self, toolkeeper: ir.Member, member: str | None = None) -> dict:
         """How a toolkeeper appears to a member's model: a callable tool,
-        described by its sign on the door (D76)."""
-        tool = TOOLS[toolkeeper.tool]
+        described by its sign on the door (D76). A connection's tool shows
+        only the arguments this member's `arguments:` lets through (D180)."""
         sign = toolkeeper.body.strip()
+        if is_connection_tool(toolkeeper.tool):
+            found = self.ctx.connection_tools.get(toolkeeper.tool) or {}
+            terms = toolkeeper.terms_for(member) if member else toolkeeper.base
+            allowed = (terms or toolkeeper.base).guardrails.get("arguments")
+            summary = found.get("description", "")
+            parameters = only_arguments(found.get("inputSchema") or {"type": "object", "properties": {}}, allowed)
+        else:
+            tool = TOOLS[toolkeeper.tool]
+            summary, parameters = tool.summary, tool.arguments
         return {"type": "function", "function": {
             "name": toolkeeper.name,
-            "description": (sign + "\n\n" if sign else "") + tool.summary,
-            "parameters": tool.arguments,
+            "description": (sign + "\n\n" if sign else "") + summary,
+            "parameters": parameters,
         }}
 
     def _settle(self, held: float, actual: float) -> None:
@@ -75,7 +86,11 @@ class Desk:
                  "toolkeeper": toolkeeper.name, "mandatory": mandatory, "tool": toolkeeper.tool,
                  "arguments": arguments}
 
+        approvals: list = []  # what the person chose when a connection's server asked them (D181)
+
         def refuse(reason: str) -> tuple[str, int]:
+            if approvals:
+                event["approvals"] = approvals
             seq = self.log.emit({**event, "access": "refused", "reason": reason,
                                  "allowance": allow, "result": None,
                                  "latency_ms": int((time.monotonic() - started) * 1000)})
@@ -97,6 +112,13 @@ class Desk:
         if per_run is not None and used_run >= per_run:
             return refuse(f"limit reached: {per_run} call{'s' if per_run != 1 else ''} a run")
 
+        allowed_arguments = guardrails.get("arguments")
+        if allowed_arguments is not None:
+            extra = sorted(set(arguments) - set(allowed_arguments))
+            if extra:
+                return refuse(f"{toolkeeper.name} does not pass on " + ", ".join(f"`{a}`" for a in extra)
+                              + "; it takes only " + ", ".join(f"`{a}`" for a in allowed_arguments))
+
         allowance.used += 1
         self.run_use[(toolkeeper.name, asker)] = used_run + 1
         allow = {"used": allowance.used, "of": per_turn}
@@ -114,18 +136,25 @@ class Desk:
                 self.run_use[(toolkeeper.name, asker)] = used_run
                 allow = {"used": allowance.used, "of": per_turn}
                 return refuse("the run's cost ceiling is reached")
+        if self.ctx.rehearsal:
+            running = asyncio.wait_for(pretend_tool(arguments, guardrails, self.ctx), timeout)
+        elif is_connection_tool(toolkeeper.tool):
+            # the server's own time is limited there: the time the person takes to approve is not
+            running = connection_tool(toolkeeper.tool)(arguments, guardrails, self.ctx, timeout, approvals)
+        else:
+            running = asyncio.wait_for(TOOLS[toolkeeper.tool].run(arguments, guardrails, self.ctx), timeout)
         try:
-            answer: Answer = await asyncio.wait_for(
-                (pretend_tool if self.ctx.rehearsal else TOOLS[toolkeeper.tool].run)(
-                    arguments, guardrails, self.ctx), timeout)
-        except Refused as e:
+            answer: Answer = await running
+        except (Refused, ConnectionProblem) as e:
             self._settle(held, 0.0)
             return refuse(str(e))
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, TimeoutError):  # two classes on Python 3.10 (review TB2)
             self._settle(held, held)  # it may have been charged: keep what was set aside
             return refuse(f"it took longer than {timeout} seconds")
         except Exception as e:  # a tool's own failure is told to the asker, not a crash
             self._settle(held, 0.0)
+            if approvals:
+                event["approvals"] = approvals
             seq = self.log.emit({**event, "access": "allowed", "allowance": allow, "result": None,
                                  "error": f"{type(e).__name__}: {e}", "timeout_s": timeout,
                                  "latency_ms": int((time.monotonic() - started) * 1000)})
@@ -136,12 +165,31 @@ class Desk:
             cost, source = price["per_call"], price["source"]
         self._settle(held, cost or 0.0)
         kept = {} if answer.logged is None else {"result_kept": False}
+        if approvals:
+            kept["approvals"] = approvals
         seq = self.log.emit({**event, "access": "allowed", "allowance": allow,
                              "result": answer.text if answer.logged is None else answer.logged, **kept,
                              "cost_usd": cost, "cost_source": source,
                              "service": answer.service, "timeout_s": timeout,
                              "latency_ms": int((time.monotonic() - started) * 1000)})
         return answer.text, seq
+
+
+def connection_tool(tool: str):
+    """A connection's tool as the desk calls it (D171): one call to the server this
+    computer names, with the person's own sign-in."""
+    from .connections import call_tool, read_connections, split_tool
+    connection_name, name = split_tool(tool)
+
+    async def run(arguments: dict, guardrails: dict, ctx: Context, timeout: float = DEFAULT_TIMEOUT,
+                  approvals: list | None = None) -> Answer:
+        found = read_connections().get(connection_name)
+        if found is None:
+            raise Refused(f"`{connection_name}` is not connected on this computer")
+        text = await call_tool(found, name, arguments, ctx.keys, approve=ctx.approve, timeout=timeout,
+                               approvals=approvals)
+        return Answer(text, service=found.url)
+    return run
 
 
 def parse_arguments(text: str):

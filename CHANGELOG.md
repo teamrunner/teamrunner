@@ -4,6 +4,88 @@ TeamRunner is an early release: a 0.0.x version may change in ways that
 break teams and run folders made with an earlier one. Each such change is
 listed here.
 
+## 0.0.9 — Gmail and Calendar, and links kept inside the team
+
+- **Links that leave a team's package are no longer followed unless you say so.** `validate`, `run` (`--rehearse` too), `experiment`, `explain` and `teamrunner ui` stop before reading any file and list each link with where it really leads; `teamrunner gather` copies them in, or **`--follow-links`** follows them, only into your teamrunner workspace and never into a `runs/` folder or to a `.env` file. Each followed link is printed as a warning every time and listed in the run's `record.json`. `teamrunner ui --follow-links` lists them before the page opens and waits for Enter; links made later are not followed until it is started again. With no workspace, or one at or above your home folder, `--follow-links` follows nothing. **To keep using shared agents in your workspace, add `--follow-links`, or run `teamrunner gather`.**
+- **An id is never written into a file outside the package, and never through a link.** A shared member or team file keeps the id it has, or none; the warning about its link says so. Adding an id now writes a new temporary file with a random name.
+- **`teamrunner gather` asks about each link** (Enter means no; `--yes` answers yes to all and still prints each), says when a link leads outside your workspace, gathers only `.md` and `.yaml` files (a folder only if it holds nothing else but a `.gitignore`), copies under a random name, and checks every file it copied for keys, private keys included. `validate`'s key check also recognises a private key.
+- Thanks to the person who reported this privately.
+
+- **One settings file: `~/.teamrunner/settings.yaml`.** It holds your
+  price overrides (`price_overrides:`, with the `models:` and `tools:` that
+  `prices.yaml` held), your connections (`connections:`) and which way flow diagrams are
+  drawn (`diagrams: down` or `across`). Keys stay in `.env` and sign-ins in
+  `sign-ins/`. TeamRunner keeps your comments when it changes a part, and
+  will not write while the file has a mistake. **An existing
+  `~/.teamrunner/prices.yaml` is still read** until settings.yaml has a
+  `price_overrides:`; each run says so: indent its lines under
+  `price_overrides:` to move it.
+- **Diagrams can run across.** A Down / Across switch beside every flow
+  diagram in `teamrunner ui` sets `diagrams:`, and `teamrunner explain`
+  follows it too. The whole picture turns, blocks included. Diagrams ask for
+  Mermaid's ELK layout by name, the one they already used, so a later
+  Mermaid cannot switch it quietly.
+- **`TEAMRUNNER_INSTALL_ID`: one install id for all your test setups.** Set
+  in the shell to an id of the form in `~/.teamrunner/install-id`, it is sent
+  by the daily version check and crash reports instead of the file's, so
+  sandboxes and fresh home folders count as one copy, not a new one each time.
+- **Connections: a toolkeeper can hold a tool of an MCP server.** A tool is
+  written `connection.tool`, such as `gmail.search_threads`; the team's
+  files name the tool, and your computer says what `gmail` is, under
+  `connections:` in `~/.teamrunner/settings.yaml` (names and addresses only, read from
+  there alone, so never part of a team or its git). Sign-ins are kept
+  apart, in `~/.teamrunner/sign-ins/`, readable only by you. One tool per
+  toolkeeper still holds, so no other tool of the server is ever shown to
+  the team. A connection's tool takes the general limits
+  (`calls_per_turn`, `calls_per_run`, `timeout`) and `arguments`.
+- **`arguments: [to, subject, body]`** lists the only arguments a
+  toolkeeper passes on to a connection's tool. The model sees only those,
+  and a request with any other (such as `bcc`) is refused and logged.
+- **A new example, `connector_demo`:** two members, each with one connection, say what the newest email in your Gmail and the next event on your Google Calendar are, and write nothing. `teamrunner new my_connectors --from connector_demo`.
+- **`teamrunner connect gmail`** (or `gcal`) connects Google's own Gmail
+  or Calendar server and signs you in. Google asks each
+  person for their own sign-in client, made once on one Google page;
+  `connect` walks you through it and asks to read mail, write drafts
+  and read calendar events (Google's permission for drafts also allows
+  sending; a team can send only through a toolkeeper that names a tool
+  that sends). `teamrunner connect` lists what is connected;
+  `--remove` takes one away. Any other MCP server can be connected with
+  `--url` (and `--key` for a server that takes a key from your `.env`).
+- **Google's approval questions reach you.** Before Google lets a team
+  read your mail, it asks you to approve, with its own choices (allow
+  once, always allow this tool, deny). A run in the terminal pauses and
+  asks; a run from the browser page shows a dialog and waits. TeamRunner
+  never chooses for you, and with nobody there to answer (a `--quiet`
+  run), the call is refused. The time you take to choose does not count
+  against the tool's `timeout`. What you chose is kept in the run's log.
+- **`connect` ends by trying it.** For Gmail it searches your inbox for
+  one email and reads it; for Calendar it looks for one event. Google asks
+  you here, about a real read, so "allow once" or "always allow" means
+  something; nothing found is shown or kept, only whether it worked. The
+  Connections panel does the same, and has a **Try it** button. `connect`
+  no longer opens Google's sign-in when you are already signed in with
+  what the connection needs.
+- **A Connections panel in the browser page**, beside Set up keys and
+  separate from it. It lists Gmail and Google Calendar with Connect and
+  Disconnect, walks you through making your own Google client the first
+  time (a link to Google's setup page, four steps, two boxes), then opens
+  Google's sign-in in a new tab and shows when you are signed in. Adding
+  Calendar after Gmail asks Google once more, for all three permissions
+  together. **Add another server…** connects any MCP server by its address;
+  **Sign out of Google** deletes your client and sign-in from this computer.
+- **The check before a run checks each connection's tool**: connected on
+  this computer, signed in, the server has the tool, and `arguments:`
+  names only arguments it takes and every one it needs. A rehearsal needs
+  no sign-in.
+- **The `about_now` tool tells the date and time**: today's date, the day of
+  the week, the time and the time zone, from a clock toolkeeper.
+  `timezone:` picks the zone (the computer's if not written); `fixed:`
+  makes the clock always tell one moment, for tests and experiments.
+  There is no `{{today}}`: prompts say to ask the clock. Three more names
+  of the same family are kept for later versions: `about_you` (facts about
+  you), `about_org` (facts about your organization) and `about_run` (facts
+  about the run); a team that names them is told so.
+
 ## 0.0.8 — crash reports, and every run drawn as a picture
 
 - **A crash sends a small report, and you can file the details yourself.** A

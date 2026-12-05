@@ -116,7 +116,8 @@ def note_decision(exp: Experiment, study_hash: str, change: str) -> None:
     path.parent.mkdir(exist_ok=True)
     line = {"experiment_hash": study_hash, "change": change,
             "at": datetime.now(timezone.utc).isoformat()}  # to the microsecond: runs are compared with it
-    with path.open("a", encoding="utf-8") as stream:
+    from .ids import open_no_link
+    with open_no_link(path) as stream:  # never through a link left at its name (D183 (7))
         stream.write(json.dumps(line) + "\n")
 
 
@@ -308,6 +309,10 @@ def block(exp: Experiment, cond: Condition, slot: Slot, *, continued_from: str |
 LOCK_FILE = ".session.lock"  # in the experiment's folder, while a session runs or evaluates
 
 
+class LockRefused(Exception):
+    pass
+
+
 class SessionLock:
     """One session at a time spends on an experiment (review 2026-11-21, NE12): two at once
     each ran every slot, and each kept its own count toward the ceiling. The lock is the
@@ -321,9 +326,13 @@ class SessionLock:
     def acquire(self) -> str | None:
         """None when this session now holds the lock; otherwise who does, in words."""
         import errno
+        if self.path.is_symlink():  # read as "held", it once let two sessions both pay (review TB13)
+            raise LockRefused(f"{self.path} is a link, and TeamRunner does not write through a link; "
+                              "remove it, and nothing else is needed")
         for _ in range(5):
             try:
-                file = self.path.open("a+", encoding="utf-8")
+                from .ids import open_no_link
+                file = open_no_link(self.path, "a+")  # never truncated through a link left at its name
             except OSError:
                 return None  # a folder that cannot be written will say so when the first run starts
             try:
@@ -464,7 +473,8 @@ class Runner:
                           run_folder=folder,
                           experiment=block(self.exp, cond, slot, study_change=self.study_change,
                                            continued_from=old.get("run_id") if old else None),
-                          max_cost=self.limit, max_cost_from=self.limit_from, continue_from=old_folder)
+                          max_cost=self.limit, max_cost_from=self.limit_from, continue_from=old_folder,
+                          links_followed=cond.links_followed or None)
         kwargs = {}
         if self.waits is not None:
             kwargs["waits"] = self.waits
@@ -476,8 +486,11 @@ class Runner:
         record = json.loads(path.read_text(encoding="utf-8")) if path else {}
         if old is not None and record:  # the old record says which run redid its slot
             old["experiment"]["replaced_by"] = record.get("run_id")
-            record_file(old_folder).write_text(json.dumps(old, indent=2, ensure_ascii=False, default=str) + "\n",
-                                               encoding="utf-8")
+            old_record = record_file(old_folder)
+            if not old_record.is_symlink():  # never written through a link (D183 (7))
+                from .ids import write_beside
+                write_beside(old_record, json.dumps(old, indent=2, ensure_ascii=False, default=str) + "\n",
+                             old_record.stat().st_mode & 0o777, newline=None)
         ceiling.settle(0.0, record.get("cost_tools_usd") or 0.0)  # tools are counted after the run
         result = {"slot": slot, "status": outcome.status, "folder": folder, "record": record,
                   "outcome": outcome}
@@ -620,7 +633,11 @@ class Runner:
         if self.rehearse:
             return self._run()
         lock = SessionLock(self.exp)
-        other = lock.acquire()
+        try:
+            other = lock.acquire()
+        except LockRefused as e:
+            self.out.say(self.out.paint.red(f"✗ {e}. Nothing was started"))
+            return 1
         if other is not None:
             self.out.say(self.out.paint.red(
                 f"✗ this experiment is already running ({other}), so nothing was started here. "
@@ -1004,8 +1021,18 @@ def run_experiment(folder: Path, out, *, rehearse: bool = False, max_cost: float
         write_ids(exp)  # D64: into the files themselves, once, so every run's copy carries them
     if not report_problems(exp, out):
         return 1
+    for p in exp.problems:  # --follow-links: each link followed, loudly (D183 (2))
+        if p.level != "error" and "--follow-links" in p.message:
+            out.say(out.paint.yellow(f"! {p.where(exp.folder) if p.file.is_relative_to(exp.folder) else p.file}  "
+                                     f"{p.message}"))
+    prices = prices if prices is not None else load_prices()
+    for problem in prices.problems:  # as a single run does: never spend at the wrong prices (review 2026-12-04, TB16)
+        out.say(out.paint.red(f"✗ {prices.shown}  {problem}"))
+    if prices.problems and not rehearse:
+        out.say("Nothing was started: fix the line, or remove it to use the default prices.")
+        return 1
     runner = Runner(exp, out, rehearse=rehearse, max_cost=max_cost, change=change, evaluating=evaluating,
-                    prices=prices if prices is not None else load_prices(), **seams)
+                    prices=prices, **seams)
     return runner.run()
 
 
@@ -1039,7 +1066,7 @@ def export_experiment(folder: Path, dest: Path, out, completed: bool = False) ->
     """`--export <dir>`: the five CSV tables (SPEC §5.5), rebuilt from the run folders;
     nothing is called. `completed`: only the runs that count."""
     from .experiment import build
-    from .export import export
+    from .export import ExportRefused, export
     exp = read_experiment(folder)
     build(exp)
     if not report_problems(exp, out):
@@ -1051,7 +1078,11 @@ def export_experiment(folder: Path, dest: Path, out, completed: bool = False) ->
     if completed:
         runs = [(f, r) for f, r in runs if r.get("run_id") in counting]
     runs.sort(key=lambda fr: ((fr[1]["experiment"].get("round") or 0), fr[0].name))
-    rows = export(exp, runs, counting, dest)
+    try:
+        rows = export(exp, runs, counting, dest)
+    except ExportRefused as e:
+        out.say(out.paint.red(f"✗ {e}; nothing was written"))
+        return 1
     shown = os.path.relpath(dest) if Path(dest).resolve().is_relative_to(Path.cwd()) else str(dest)
     which = "the runs that count" if completed else "every run, with `counts` saying which count"
     out.say(f"exported {len(runs)} run{'s' if len(runs) != 1 else ''} ({which}) to {shown}/")

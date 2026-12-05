@@ -8,6 +8,7 @@ def _no_remembered_workspace(tmp_path_factory, monkeypatch):
     """Tests never read the developer's own key file or shell workspace; a test that needs one sets it."""
     monkeypatch.setenv("TEAMRUNNER_HOME", str(tmp_path_factory.mktemp("teamrunner_home")))
     monkeypatch.delenv("TEAMRUNNER_WORKSPACE", raising=False)
+    monkeypatch.delenv("TEAMRUNNER_INSTALL_ID", raising=False)
 
 
 @pytest.fixture(autouse=True)

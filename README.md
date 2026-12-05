@@ -42,6 +42,8 @@ Then the [tutorial](#tutorial-your-first-debate-in-10-minutes) builds a team of 
 - [Tutorial: your first debate in 10 minutes](#tutorial-your-first-debate-in-10-minutes)
 - [Tutorial part 2: your first experiment](#tutorial-part-2-your-first-experiment)
 - [Use TeamRunner in your browser](#use-teamrunner-in-your-browser)
+- [Connect your own accounts: Gmail, Calendar and other MCP servers](#connect-your-own-accounts-gmail-calendar-and-other-mcp-servers)
+- [Agents shared between teams: links](#agents-shared-between-teams-links)
 - [What lands in a run folder](#what-lands-in-a-run-folder)
   - [What your runs keep, and where your words go](#what-your-runs-keep-and-where-your-words-go)
 - [Going further: the worked examples](#going-further-the-worked-examples)
@@ -109,6 +111,8 @@ pip install teamrunner                     # or this, if you already have Python
 ```
 
 Later, `teamrunner --update` updates it the same way it was installed.
+
+**On Windows on ARM** (Snapdragon and other ARM laptops), install with an x64 Python, which Windows runs for you: `uv tool install --python cpython-3.13-windows-x86_64-none teamrunner`. Some packages TeamRunner needs are not yet built for ARM Windows, so an ARM Python cannot install it.
 
 Put your key in TeamRunner's key file, `~/.teamrunner/.env` (in your home folder, outside every team). One key is enough: the one for the provider your team's model uses. This tutorial's team runs on OpenAI:
 
@@ -287,7 +291,7 @@ The advocate gave the stronger evidence and answered every point…
 - **reasoning:** stronger evidence
 ```
 
-Each turn shows who spoke, what they decided, how long it took, what it cost and the start of what they said. Costs are estimates — providers report tokens, not prices, so TeamRunner multiplies exact token counts by list prices — hence the `≈`. If you pay different prices, write yours in `~/.teamrunner/prices.yaml`; every run records each price it used and where it came from. `--verbose` shows everything said in full, with tokens and the exact model used; `--quiet` prints nothing at all, for scripts and experiments, and reports how the run went through its exit code and the run folder.
+Each turn shows who spoke, what they decided, how long it took, what it cost and the start of what they said. Costs are estimates — providers report tokens, not prices, so TeamRunner multiplies exact token counts by list prices — hence the `≈`. If you pay different prices, write yours under `price_overrides:` in `~/.teamrunner/settings.yaml`; every run records each price it used and where it came from. `--verbose` shows everything said in full, with tokens and the exact model used; `--quiet` prints nothing at all, for scripts and experiments, and reports how the run went through its exit code and the run folder.
 
 Later, `teamrunner runs` lists every run of this package — when, which team, the input, the result (`winner = advocate`), status, time and cost — and `teamrunner runs latest` (or `teamrunner runs 14:32`) shows one again exactly as it looked while it ran.
 
@@ -436,7 +440,7 @@ A toolkeeper step means the member just before it must end its turn with a reque
 
 `teamrunner explain .` prints, in plain English, who may use which toolkeeper and on what terms.
 
-TeamRunner has six built-in tools: `web_search_brave` (Brave Search), `read_page` (a link in, the page's text out), `read_file` (a file the run was given with `--file`, its text out), `run_code` (Python in a sandbox: no internet unless the toolkeeper allows it, and files written only in the run's own work folder), `read_email` (one email from a folder of `.eml` files in the package) and `save_draft` (a reply saved in the run's `work/outbox/`, never sent, addressed only to the email's sender unless `reply_only: false`). The sandbox is Python running in WebAssembly. Deno installs with TeamRunner, and Pyodide is downloaded from npm on first use; it can use packages built for it (numpy, pandas, scipy, sympy and many more), but not every package. The `fact_checked` example gives the fact checker a second toolkeeper, `sandbox.md`, so it can check the sums in a claim by running them. A toolkeeper holds one tool for now, so its limits always mean one thing; a member who needs two tools asks two toolkeepers, as the fact checker does here. The `reference_check` example uses `read_page` and `read_file`: it checks every reference in a paper.
+TeamRunner has seven built-in tools: `web_search_brave` (Brave Search), `read_page` (a link in, the page's text out), `read_file` (a file the run was given with `--file`, its text out), `run_code` (Python in a sandbox: no internet unless the toolkeeper allows it, and files written only in the run's own work folder), `read_email` (one email from a folder of `.eml` files in the package) `save_draft` (a reply saved in the run's `work/outbox/`, never sent, addressed only to the email's sender unless `reply_only: false`) and `about_now` (the date, the day of the week, the time and the time zone; `timezone:` picks the zone and `fixed:` makes it always tell one moment, for tests and experiments). There is no `{{today}}`: a prompt says to ask the clock, a toolkeeper holding `about_now`. Three more names of its family are kept for later versions: `about_you`, facts about you; `about_org`, facts about your organization; and `about_run`, facts about the run. The sandbox is Python running in WebAssembly. Deno installs with TeamRunner, and Pyodide is downloaded from npm on first use; it can use packages built for it (numpy, pandas, scipy, sympy and many more), but not every package. A toolkeeper can also hold a tool of a server you connected, such as Gmail: see [Connect your own accounts](#connect-your-own-accounts-gmail-calendar-and-other-mcp-servers). The `fact_checked` example gives the fact checker a second toolkeeper, `sandbox.md`, so it can check the sums in a claim by running them. A toolkeeper holds one tool for now, so its limits always mean one thing; a member who needs two tools asks two toolkeepers, as the fact checker does here. The `reference_check` example uses `read_page` and `read_file`: it checks every reference in a paper.
 
 ---
 
@@ -640,7 +644,7 @@ inputs:
 
 ## Use TeamRunner in your browser
 
-The local browser interface was introduced in 0.0.4. The workspace layout and controls below are those of 0.0.8:
+The local browser interface was introduced in 0.0.4. The workspace layout and controls below are those of 0.0.9:
 
 ```bash
 teamrunner ui
@@ -661,10 +665,10 @@ The page has two sides, chosen above the sidebar: **Teams** and **Experiments**.
 Under **Teams**, three tabs act on the team you chose, named at the top of the page:
 
 - **Files** edits it.
-- **Flow diagram** draws its `chair.md`.
+- **Flow diagram** draws its `chair.md`. **Flow: ↓ →** beside it draws every diagram down the page or across it; `teamrunner explain --diagram` follows the same choice, kept as `diagrams:` in `~/.teamrunner/settings.yaml`.
 - **Runs** lists its runs (filter by status, search the message and output) and opens one: the run in progress as it happens, and once it is saved, the same run with its output. **Show as: Wall** draws every run as a small picture of its turns instead of a table, so runs that went differently stand out; click one to open it.
 
-A dot beside **Teams** means a run is in progress.
+A dot beside **Teams** means a run is in progress. **Connections**, beside **Set up keys**, connects Gmail, Google Calendar and other MCP servers ([below](#connect-your-own-accounts-gmail-calendar-and-other-mcp-servers)); when Google asks you to approve a call during a run, the page shows its question in a dialog and waits. `teamrunner ui --follow-links` follows links out of a package, as listed before the page opens ([links](#agents-shared-between-teams-links)).
 
 Under **Experiments**:
 
@@ -684,6 +688,68 @@ Select two runs to compare their outputs, cost, time, paths and member versions.
 **Re-run with these inputs…** uses the current team with the old run's input values and copied input files. It does not restore old member versions. **Edit a copy of the saved team…** appears only when a run contains `resolved/team.yaml`; it creates an independent team with fresh IDs and lineage. Open the teams' parent folder to give that copy a place outside the original team. Ordinary runs do not yet save a complete resolved team, so their original files cannot be reconstructed from prompts alone.
 
 Every run has **Open folder** and raw-file download links. The editor stays inside the folder you opened, and run records remain read-only. The server listens only on this computer at `127.0.0.1`, with a random access token. Editor, Markdown and diagram assets are bundled for offline use; model calls and online checks still need their usual services. The page adds no database or separate project format, and shows equivalent CLI commands alongside actions.
+
+---
+
+## Connect your own accounts: Gmail, Calendar and other MCP servers
+
+From 0.0.9, a toolkeeper can hold a tool of an **MCP server**: a service that offers tools to AI programs in a standard form (the Model Context Protocol). Google runs one for Gmail and one for Google Calendar; many other services run their own. A team can then read your mail, look at your calendar or leave a draft, through a toolkeeper, on the same terms as any other tool.
+
+**Connect once, on this computer.**
+
+```bash
+teamrunner connect gmail     # or gcal, for Google Calendar
+teamrunner connect           # list what is connected
+teamrunner connect gmail --remove
+```
+
+Or, in `teamrunner ui`, choose **Connections**, beside **Set up keys**. Google asks each person for their own sign-in client, made once on one Google page, in about five minutes: `connect` (and the panel) gives you the link, says what to choose there, and asks for the Client ID and Client Secret it shows. Then Google's sign-in opens in your browser. TeamRunner asks Google to read mail, write drafts and read calendar events. Google's permission to write drafts also lets a program send mail, and Gmail's server has tools that send (`send_message`, `reply`, `forward`). A team is shown only the tools its toolkeepers name, so a team with no toolkeeper holding a tool that sends cannot send; one that names such a tool can send mail as you. Adding Calendar after Gmail asks Google once more, for all three together. `connect` ends by trying it: for Gmail it searches your inbox for one email and reads it; for Calendar it looks for one event. Nothing found is shown or kept, only whether it worked. The panel's **Try it** does the same, and **Sign out of Google** deletes your client and sign-in from this computer.
+
+Any other MCP server connects by its address: `teamrunner connect notes --url https://example.com/mcp`, with `--key NOTES_API_KEY` if it takes a key from your key file (in the panel: **Add another server…**).
+
+**A toolkeeper names the tool, written `connection.tool`:**
+
+```markdown
+---
+description: Leaves one reply in Gmail Drafts; cannot send
+kind: toolkeeper
+tools:
+  gmail.create_draft: {arguments: [to, subject, body], calls_per_turn: 1, calls_per_run: 1}
+access:
+  clerk: standard
+---
+I leave a reply in your Gmail Drafts folder, where you read it before
+anything is sent. Send me who it goes to, the subject and the reply's text.
+```
+
+- **The team names the tool; your computer says what `gmail` is.** Connections are listed under `connections:` in `~/.teamrunner/settings.yaml`, names and addresses only, and are read from there alone, so they are never part of a team or its git. Sign-ins are kept apart, in `~/.teamrunner/sign-ins/`, readable only by you. A team someone sends you can name `gmail.create_draft`, but it reaches your Gmail only if you connected it.
+- **One tool per toolkeeper still holds**, so no other tool of the server is ever shown to the team. A team that should search mail and read threads has two toolkeepers.
+- **`arguments:` lists the only arguments passed on.** The model sees only those, and a request with any other (such as `bcc`) is refused and logged. A connection's tool also takes `calls_per_turn`, `calls_per_run` and `timeout`.
+- **The check before a run checks each connection's tool:** connected on this computer, signed in, the server has the tool, and `arguments:` names only arguments it takes and every one it needs. `--rehearse` needs the connection but no sign-in, and calls no tool: it only asks the server which tools it has.
+
+**Google asks you before a team reads your mail.** Google's server may stop a call and ask you to approve it, with its own choices (allow once, always allow this tool, deny). A run in the terminal pauses and asks; a run from the browser page shows a dialog and waits. TeamRunner never chooses for you; with nobody there to answer (a `--quiet` run, or an experiment's runs), the call is refused. The time you take does not count against the tool's `timeout`, and what you chose is kept in the run's log.
+
+**What it reads is kept, and sent to your model.** Like a page `read_page` fetched, an email a toolkeeper read is in the run folder, in full, and goes to the model provider of the member who asked. Connect only the accounts you would put through that provider, and share a run folder only when you would share all of it.
+
+**Try it: the connector demo.** Once Gmail and Calendar are connected, the smallest team that uses them is two members, each with its own toolkeeper, one turn each:
+
+```bash
+teamrunner new my_connectors --from connector_demo
+teamrunner run my_connectors
+```
+
+One says who the newest email in your inbox is from, when it came and its subject; the other, when the next event on your calendar starts, its title and who organised it. Neither can write anything. Answer Google's question in the terminal when it asks; with nobody there to answer, Google withholds the mail and the mail reader says it found none.
+
+---
+
+## Agents shared between teams: links
+
+You may keep one agent in one place and link it into several teams (a symbolic link, or on Windows a junction). From 0.0.9, **a link that leads out of a package is not followed unless you say so**: `validate`, `run` (`--rehearse` too), `experiment`, `explain` and `teamrunner ui` stop before reading any file and list each such link with where it really leads. Links that stay inside the package work as before. Two ways on:
+
+- **`teamrunner gather`** makes the package whole: it lists each link, asks about it (Enter means no; `--yes` answers yes to all and still prints each), and replaces it with a real copy. It copies `.md` and `.yaml` files only, a linked folder only if it holds nothing else but a `.gitignore`, and checks what it copied for keys. Do this before you share a team.
+- **`--follow-links`** follows them, only into your teamrunner workspace, never into a `runs/` folder and never to a `.env` file. Each followed link is printed as a warning every time and listed in the run's `record.json`. With no workspace set, or one at or above your home folder, it follows nothing. `teamrunner ui --follow-links` lists the links before the page opens and waits for Enter; a link made after that is not followed until you start it again.
+
+A shared file gets no id while it is shared, since TeamRunner never writes outside the package or through a link; once gathered, the package's copy gets one.
 
 ---
 
@@ -732,7 +798,7 @@ runs that exact team again; `--runs-dir` keeps the new run out of `resolved/`, s
 
 **Key values are not deliberately recorded.** Do not paste secrets into inputs or prompts: those are logged. `record.json` records only where each configured key came from (`"OPENAI_API_KEY": "key_file"`), never the key. Keys live in `~/.teamrunner/.env`, which only you can read, outside every team.
 
-**Before you run a team someone sent you**, read it as you would a script: `teamrunner explain` shows its models, its toolkeepers and who may use them on what terms. A team's files can choose the models your keys pay for, give its members tools (web search, reading pages and files, a Python sandbox, a mailbox), and, from the command line, let `run_code` read folders it names anywhere on your computer (`paths`) or point an email toolkeeper at a folder elsewhere (`mailbox`); with `network: true`, code that reads those folders can send what it reads to the internet. The browser page refuses such folders outside the one you opened. A team's files cannot change where your keys are sent, write outside the team's own folder and its runs, reach this computer's or your network's services from the sandbox, or run programs on your computer.
+**Before you run a team someone sent you**, read it as you would a script: `teamrunner explain` shows its models, its toolkeepers and who may use them on what terms. A team's files can choose the models your keys pay for, give its members tools (web search, reading pages and files, a Python sandbox, a mailbox), and, from the command line, let `run_code` read folders it names anywhere on your computer (`paths`) or point an email toolkeeper at a folder elsewhere (`mailbox`); with `network: true`, code that reads those folders can send what it reads to the internet. The browser page refuses such folders outside the one you opened. A team can name a tool of a connection, such as `gmail.search_threads`, but it reaches only what you connected on this computer, and Google asks you before it reads mail. A team whose toolkeeper names a Gmail tool that sends (`send_message`, `reply`, `forward`) can send mail as you. A link that leads out of a team is not followed unless you give `--follow-links`, and then only into your workspace. A team's files cannot change where your keys are sent, write outside the team's own folder and its runs, reach this computer's or your network's services from the sandbox, or run programs on your computer.
 
 **Sharing a team through git does not share its runs**: `teamrunner new` puts `runs/` in the team's `.gitignore`. If you zip or copy the folder yourself, leave `runs/` out.
 
@@ -757,7 +823,9 @@ two headers and nothing else: `User-Agent: TeamRunner/<version> (python
 names, models, files, paths, keys or commands. We use them to know which versions
 are in use before raising a minimum, and how many copies are active. The install
 id is random, made on the first check and kept in `~/.teamrunner/install-id`; it is
-tied to nothing, and deleting it makes a new one. The server does not store your IP
+tied to nothing, and deleting it makes a new one. `TEAMRUNNER_INSTALL_ID`, set in the
+shell to an id of the same form, is sent instead, so test setups with a fresh home each
+time count as one copy rather than many. The server does not store your IP
 address. If the check fails, TeamRunner says nothing and carries on.
 `TEAMRUNNER_NO_VERSION_CHECK=1` hides the update reminder and nothing else: the daily
 request is still sent, because a version with a known security problem refuses to run
@@ -803,7 +871,7 @@ Local models do not prevent those other network requests. See
 
 ## Going further: the worked examples
 
-Seven example teams and one example experiment ship with TeamRunner, simplest first. Copy one by name to start from it: `teamrunner new my_team --from orchestrators_lite`. Most are published multi-agent papers or projects, recast as TeamRunner files.
+Eight example teams and one example experiment ship with TeamRunner, simplest first. Copy one by name to start from it: `teamrunner new my_team --from orchestrators_lite`. Most are published multi-agent papers or projects, recast as TeamRunner files.
 
 The introductory `demo`, `round_robin`, and `multi_agent_debate` examples use the free, limited `teamrunner/demoLLM` service. No API key is needed:
 
@@ -812,7 +880,7 @@ teamrunner new my_debate --from round_robin
 teamrunner run my_debate
 ```
 
-`hiring_committee`, `orchestrators_lite`, `fact_checked`, and `reference_check` use `anthropic/claude-haiku-5-5` directly. Add `ANTHROPIC_API_KEY=your-key` to `~/.teamrunner/.env`, outside every team folder, with API credits available. The committee and code-review meetings are longer than the introductory demos, so they use your own model allowance. No example requires an OpenRouter key.
+`hiring_committee`, `orchestrators_lite`, `fact_checked`, `reference_check` and `connector_demo` use `anthropic/claude-haiku-5-5` directly. Add `ANTHROPIC_API_KEY=your-key` to `~/.teamrunner/.env`, outside every team folder, with API credits available. The committee and code-review meetings are longer than the introductory demos, so they use your own model allowance. No example requires an OpenRouter key.
 
 Add `--rehearse` to check a flow without calling a model; a rehearsal does not verify live model or tool behavior. The two source-checking examples read public pages and Crossref without extra keys; access restrictions, rate limits and missing abstracts or PDFs can still limit their evidence. The fact checker's Python sandbox downloads its runtime on first use. The code-review example uses illustrative model settings rather than the source paper's model.
 
@@ -826,6 +894,7 @@ Add `--rehearse` to check a flow without calling a model; a rehearsal does not v
 | **`fact_checked/`** | — | The debate with a fact checker: decisions that send a speech back, counted tries, and toolkeepers — a public-source reader with different terms for different members, a required source-reading step, and a Python sandbox. |
 | **`leader_vs_flat`** (an experiment) | Fukui 2026, Act 2 (lite) | `orchestrators_lite` with and without a visible leader, scored by answer keys: how many planted bugs reach the report, and how many that someone raised are left out of it. `teamrunner new my_study --from leader_vs_flat` copies it, and its team. |
 | **`reference_check/`** | sciwrite-lint (Samsonau 2026) | Checks every reference in a paper: that it exists, that its details are right, and that the cited paper says what the citing sentence claims. A paper given as a link or a file (`--file`), toolkeepers holding `read_page` and `read_file`, the same tool under two toolkeepers with different `domains`, a decision that can stop the run, and batches of ten as a loop with a counted exit. |
+| **`connector_demo/`** | — | The smallest team that uses your own accounts: two members, each on its own with one connection, say what the newest email in your Gmail and the next event on your Google Calendar are. Writes nothing. Needs Gmail and Calendar connected (see [Connect your own accounts](#connect-your-own-accounts-gmail-calendar-and-other-mcp-servers)). |
 
 ---
 
@@ -885,7 +954,7 @@ There are many good ways to *build* a multi-agent application. There is almost n
 
 ## Costs, license and responsible use
 
-**Status:** early release; the current version is 0.0.8.
+**Status:** early release; the current version is 0.0.9.
 
 **License:** [GPL-3.0-or-later](https://github.com/teamrunner/teamrunner/blob/main/LICENSE), like R. Using TeamRunner does not by itself put your teams, runs or results under the GPL. You choose terms for material you own; provider terms and third-party rights still apply, and AI output ownership or exclusivity is not guaranteed; the shipped examples, the files `teamrunner new` writes and the authoring guide use MIT-0. Pull requests are not open yet — see [CONTRIBUTING.md](https://github.com/teamrunner/teamrunner/blob/main/CONTRIBUTING.md).
 
@@ -942,6 +1011,8 @@ Everyone taking part in the project's spaces, issues included, is asked to follo
 - **Git-ignored** — left out of what git shares; `runs/` is git-ignored.
 - **LiteLLM** — the library TeamRunner uses to talk to every model provider.
 - **Deno, Pyodide, WebAssembly** — what runs `run_code`'s Python in a sandbox: Deno runs it, Pyodide is Python built for WebAssembly, a format browsers run safely.
+- **MCP (Model Context Protocol)** — a standard way for a service to offer tools to AI programs; a **connection** is an MCP server you connected on your computer, such as Gmail.
+- **Link** — a file or folder that stands for one somewhere else (a symbolic link; on Windows, also a junction).
 - **DuckDB** — a database you can point at files on your disk, such as the run logs, without loading them anywhere.
 
 ---
@@ -956,7 +1027,7 @@ Inside a package, these names are reserved. **Every one of them is optional exce
 | `*.md` | A member: frontmatter + body. `kind:` is `llm` (default) or `toolkeeper`. The name is the filename, minus any numeric prefix | — |
 | `*.md` with `kind: toolkeeper` | The member who holds a tool: `tools:` with the base terms, `access:` for who may use it on what terms, and the sign on the door as the body | No tools can be used |
 | `chair.md` | How the team is run: the script, as the file's body | Everyone may talk to everyone; members act in alphabetical filename order, one turn each |
-| `tools/` | Reserved. Toolkeepers use the built-ins: `web_search_brave`, `read_page`, `read_file`, `run_code`, `read_email`, `save_draft` | Built-ins only |
+| `tools/` | Reserved. Toolkeepers use the built-ins (`web_search_brave`, `read_page`, `read_file`, `run_code`, `read_email`, `save_draft`, `about_now`) or a tool of a connection, `connection.tool` | Built-ins only |
 | `models/` | Model profiles: a model and its settings in one `.yaml`, named by agents as `model: careful.yaml` or by `team.yaml` as `default_model:` | Agents name provider models directly |
 | `runs/` | Where every run of this package is logged, whichever team you started; git-ignored | Created on the first run |
 
@@ -979,9 +1050,12 @@ Inside a package, these names are reserved. **Every one of them is optional exce
 | `mailbox` | `read_email`, `save_draft` | `mailbox` in the package |
 | `only_input` | `read_email` | any email in the mailbox |
 | `reply_only` | `save_draft` | `true`: a draft goes only to the email's sender |
+| `timezone` | `about_now` | the computer's time zone; a name such as `Europe/Berlin` |
+| `fixed` | `about_now` | none: the real time; a date and time makes the clock always tell that moment |
+| `arguments` | a connection's tool | every argument the tool takes; a list names the only ones passed on |
 
 In `access:`, a member's line is its own terms, or `standard` for the base terms, or `deny`; `others:` beside the table says what everyone not listed gets (`deny` if absent).
 
 Outside the package, in a folder of its own: `experiment.md` (the conditions — each `from:` a team, with what to `change:` — or `factors:` for a full factorial; replications, seed, metrics, limits; your question as the body) with the study's `variants/`, `metrics/` (answer keys as `.yaml`, evaluators as `.md`) and `tasks/`. Changed conditions are built in `conditions/`, and the experiment's runs land in its own `runs/`.
 
-A flow names members and blocks by their bare names (`judge`); a model profile is named with its `.yaml`. Links to shared files outside the package are fine while you work — `validate` and `run` warn about each one loudly, and `teamrunner gather` copies them in before you hand the package over. Quote your strings — `no` is a word, not a boolean.
+A flow names members and blocks by their bare names (`judge`); a model profile is named with its `.yaml`. A link that leads out of the package is not followed unless you give `--follow-links`; `teamrunner gather` copies what it leads to in ([links](#agents-shared-between-teams-links)). Quote your strings — `no` is a word, not a boolean.

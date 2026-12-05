@@ -375,6 +375,47 @@ def test_a_grade_whose_reply_never_fit_is_tried_again(exp):
     assert all(any(x["output"] for x in lines(f)) for f in folders)
 
 
+def test_a_paid_try_is_kept_when_a_later_try_fails(exp):
+    """TB10 (review 2026-12-04): an unfit reply was paid for, the next try failed, and its
+    cost was lost, so the ceiling undercounted. The line is kept, with no grade."""
+    class UnfitThenDown(Grader):
+        async def complete(self, model, params, messages, schema, tools=None):
+            if "Grade this review" in messages[0]["content"]:
+                self.calls += 1
+                if len(messages) > 2:
+                    raise RuntimeError("provider down")
+                return Reply("not the form", model, {"input": 10, "output": 5}, 0.25, 1)
+            return await super().complete(model, params, messages, schema, tools)
+
+    go(exp, UnfitThenDown())
+    folders = sorted(p for p in (exp / "runs").iterdir() if p.is_dir())
+    for f in folders:
+        made = lines(f)
+        assert len(made) == 1 and made[0]["output"] is None and made[0]["cost_usd"] == 0.25
+        assert "stopped after a paid try: RuntimeError: provider down" in made[0]["problem"]
+    from teamrunner.evaluate import spent_on
+    assert spent_on([(f, {}) for f in folders], None) == 0.25 * len(folders)
+    model = Grader()
+    go(exp, model)
+    assert model.calls == len(folders) and all(any(x["output"] for x in lines(f)) for f in folders)
+
+
+def test_a_linked_evaluations_folder_is_never_written_through(exp, tmp_path):
+    """NS2 leftover (review 2026-12-04): a run folder's `evaluations` as a link sent the
+    grades to another folder. It is refused before the model is paid (review of the fixes, PB5)."""
+    go(exp, Grader())
+    folder = sorted(p for p in (exp / "runs").iterdir() if p.is_dir())[0]
+    import shutil
+    shutil.rmtree(folder / "evaluations")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (folder / "evaluations").symlink_to(elsewhere, target_is_directory=True)
+    model = Grader()
+    code, out = go(exp, model)
+    assert model.calls == 0 and list(elsewhere.iterdir()) == []
+    assert "is a link" in out
+
+
 def test_raising_evaluations_adds_grades_and_a_description_changes_nothing(exp):
     """E10 (review 2026-11-16): the version covered `evaluations:` and `description:`, so raising
     1 to 2 paid for every grade again."""

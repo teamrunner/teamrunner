@@ -165,18 +165,34 @@ def save_key(path: Path, name: str, value: str) -> None:
 
 
 def remove_key(path: Path, name: str) -> None:
-    """Take a key out of a package `.env`; delete the file if nothing else is left."""
+    """Take a key out of a package `.env`; delete the file if nothing else is left.
+    Never through a link, and never at a name a package could have put a link at (D183 (7))."""
+    import stat
+    from .ids import write_beside
+    if path.is_symlink():
+        return
     kept = [line for line in env_text(path).splitlines(keepends=True)
             if not ((m := LINE.match(line)) and m[1] == name)]
     if any(line.strip() and not line.strip().startswith("#") for line in kept):
-        path.write_text("".join(kept), encoding="utf-8")
+        write_beside(path, "".join(kept), stat.S_IMODE(path.stat().st_mode))
     else:
         path.unlink()
 
 
 def package_envs(top: Path) -> list[Path]:
-    return [p for p in sorted(top.rglob(".env"))
-            if p.is_file() and p.relative_to(top).parts[0] != RUNS_DIR]
+    """A package's own `.env` files: never one reached through a link (D183 (8)), and none
+    in a hidden folder or in runs/."""
+    from .links import is_link, real, within
+    found = []
+    for p in sorted(top.rglob(".env")):
+        inside = p.relative_to(top).parts
+        if inside[0] == RUNS_DIR or any(part.startswith(".") for part in inside[:-1]) or not p.is_file():
+            continue
+        if any(is_link(top.joinpath(*inside[:i + 1])) for i in range(len(inside))) \
+                or not within(real(p), real(top)):
+            continue
+        found.append(p)
+    return found
 
 
 @dataclass

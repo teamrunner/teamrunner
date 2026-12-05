@@ -25,6 +25,7 @@ from ruamel.yaml.comments import CommentedMap
 
 from . import vocabulary as V
 from .inputs import InputError, read_task_file
+from .links import is_link, loops_back
 from .loader import (CHAIR_FILE, MANAGER_FILE, MODELS_DIR, RUNS_DIR, TEAM_FILE, WHITEBOARD_FILE,
                      Doc, ThreadYAML, find_top, member_name, read_yaml, split_frontmatter)
 from .problems import Problems
@@ -86,6 +87,8 @@ class Condition:
     inputs: dict | None = None  # every input's value: the task's, else the team's defaults
     study_hash: str | None = None
     study_hash_before: str | None = None  # as 0.0.7 and earlier computed it (NE5)
+    # D183 (8): the links its base's package follows, for each run's record.json (review TB19)
+    links_followed: list = field(default_factory=list)
 
 
 @dataclass
@@ -531,7 +534,7 @@ def build(exp: Experiment) -> Experiment:
             exp.problems.error(exp.task, str(e))
     for cond in exp.conditions:
         if cond.changes:
-            if not _build_condition(exp, cond):
+            if not _links_followed(exp, cond) or not _build_condition(exp, cond):
                 continue
         else:
             cond.folder = cond.base
@@ -540,6 +543,10 @@ def build(exp: Experiment) -> Experiment:
         except NotATeam as e:
             exp.problems.error(exp.path, str(e), line=cond.line)
             continue
+        if not cond.changes:  # run as written: the links its own check followed (TB19)
+            top = cond.report.package.top
+            cond.links_followed = [{"link": link.relative_to(top).as_posix(), "leads_to": str(target)}
+                                   for link, target in cond.report.links_followed]
         _sort_problems(exp, cond)
         if cond.report.ok:
             cond.inputs = _inputs(exp, cond, task_inputs)
@@ -568,6 +575,25 @@ def build(exp: Experiment) -> Experiment:
     return exp
 
 
+def _links_followed(exp: Experiment, cond: Condition) -> bool:
+    """A condition's copy of its team is made by reading every file of the base's package:
+    first, every link out of that package must be one that may be followed (D183 (1))."""
+    from . import links
+    top = find_top(cond.base)
+    found = links.check(top)
+    cond.links_followed = [{"link": link.relative_to(top).as_posix(), "leads_to": str(target)}
+                           for link, target in found.followed]
+    for r in found.refused:
+        if not any(p.file == r.link and p.level == "error" for p in exp.problems):
+            exp.problems.error(r.link, f"this is a link to {r.target}, outside the package; {r.why}", fix=r.fix)
+    for link, target in found.followed:
+        if not any(p.file == link for p in exp.problems):
+            exp.problems.warning(link, f"this is a link to {target}, outside the package, followed because of "
+                                 "--follow-links; the package will break if it is copied as it is",
+                                 fix="run `teamrunner gather` to replace it with a real copy")
+    return not found.refused
+
+
 def write_ids(exp: Experiment) -> Experiment:
     """Before an experiment runs (D64, as a single run does): give every file of
     each base team that lacks one an id, in the files themselves, and every
@@ -594,15 +620,16 @@ def _id_of(path: Path) -> str | None:
     return found.group(1) if found else None
 
 
-def _give_id(source: Path, target: Path, exists: bool, ulid: str | None = None) -> None:
+def _give_id(source: Path, target: Path, exists: bool, ulid: str | None = None, *, exp_folder: Path) -> None:
     """Write an id into the member file `source` if it has none: `ulid`, else `target`'s
-    when it `exists`, else a new one."""
+    when it `exists`, else a new one. `source` is a variant, and is written only if it is
+    really in the experiment's folder (D183 (6))."""
     parts = split_frontmatter(source.read_text(encoding="utf-8"))
     if parts is None or parts[1] is None or _ID.search(parts[0]):
         return  # not a member file (a chair's flow), or it has its id already
     from .ids import write_member_id
     what = "toolkeeper" if re.search(r"^kind:\s*toolkeeper\b", parts[0], re.M) else "agent"
-    write_member_id(source, what, ulid or (_id_of(target) if exists else None))
+    write_member_id(source, what, ulid or (_id_of(target) if exists else None), within=exp_folder)
 
 
 def _sort_problems(exp: Experiment, cond: Condition) -> None:
@@ -757,9 +784,21 @@ def copy_package(top: Path, dest: Path) -> None:
     runs/, the generated note and hidden files (a package's own .env among
     them) stay behind."""
     def ignore(folder, names):
-        skip = {n for n in names if n.startswith(".") and n != ".gitignore"}
-        if Path(folder) == top:
+        here = Path(folder)
+        # A `.gitignore` that is a link is not the package's own (review TS2).
+        skip = {n for n in names if n.startswith(".") and (n != ".gitignore" or (here / n).is_symlink())}
+        if here == top:
             skip |= {RUNS_DIR, MARKER}
+        for name in names:
+            path = here / name
+            # A link that leads nowhere cannot be read in the team either, so the copy leaves it
+            # out as the team does; `validate` names it. Tested by its own full path: copytree's
+            # `ignore_dangling_symlinks` tests a relative link against the current folder, so a
+            # member `-> common/judge.md` was dropped unless the command ran inside the team
+            # (review 2026-12-04, TB1). A folder link back to a folder above it is not walked.
+            # `is_link`, not `islink`: a Windows junction back up loops as well (review of the fixes, PB6)
+            if is_link(path) and (not os.path.exists(path) or loops_back(top, path)):
+                skip.add(name)
         return skip
 
     def link_or_copy(src, dst):
@@ -771,10 +810,7 @@ def copy_package(top: Path, dest: Path) -> None:
                 pass
         return shutil.copy2(src, dst)
 
-    # A link that leads nowhere cannot be read in the team either, so the copy leaves it out as
-    # the team effectively does; `validate` names the link. Before, it was a crash (NS8).
-    shutil.copytree(top, dest, ignore=ignore, copy_function=link_or_copy, symlinks=False,
-                    ignore_dangling_symlinks=True)
+    shutil.copytree(top, dest, ignore=ignore, copy_function=link_or_copy, symlinks=False)
 
 
 def _is_field(key: str) -> bool:
@@ -926,7 +962,7 @@ def _whole_file(exp: Experiment, line, key: str, target: Path, value, exists: bo
         return
     before = _id_of(target) if exists else None
     if exp.writing_ids:
-        _give_id(source, target, exists)
+        _give_id(source, target, exists, exp_folder=exp.folder)
     shutil.copyfile(source, target)
     # One variant file may stand in for two members. It carries the first one's id, so in the
     # second one's copy that id is put back to the member's own: left as it was, the two were
@@ -1023,16 +1059,14 @@ def canonical_files(top: Path, notes_anywhere: bool = False) -> dict[str, object
 def _every_file(top: Path) -> list[Path]:
     """Every file under `top`, a linked folder's files included, as the copy made for a run
     has them: left out, the copy's hash differed from the plan's and every run stopped with
-    "changed while the experiment was running" (review 2026-11-21, NE17). A link back to a
-    folder already walked is not followed again."""
-    found, seen = [], set()
+    "changed while the experiment was running" (review 2026-11-21, NE17). A folder reached by
+    two paths counts under both, as the copy holds it twice (review 2026-12-04, NE17); only a
+    link back to a folder above it is not walked, as the copy leaves it out."""
+    found = []
     for folder, dirs, names in os.walk(top, followlinks=True):
-        real = os.path.realpath(folder)
-        if real in seen:
-            dirs[:] = []
-            continue
-        seen.add(real)
-        found += [Path(folder) / name for name in names]
+        here = Path(folder)
+        dirs[:] = [d for d in dirs if not (is_link(here / d) and loops_back(top, here / d))]  # PB6
+        found += [here / name for name in names]
     return sorted(found)
 
 

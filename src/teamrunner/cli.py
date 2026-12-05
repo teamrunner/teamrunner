@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -86,6 +88,14 @@ def _online_check(report, out, quiet: bool):
     return check
 
 
+def _say_followed(report: Report, out: Style) -> None:
+    """--follow-links: each link followed, loudly, every time (D183 (2))."""
+    for link, target in report.links_followed:
+        shown = link.relative_to(report.package.top) if link.is_relative_to(report.package.top) else link
+        print(out.yellow(f"! {shown} is a link to {target}, outside the package, followed because of "
+                         "--follow-links"), file=sys.stderr)
+
+
 def cmd_validate(args) -> int:
     out = Style(sys.stdout)
     try:
@@ -149,6 +159,30 @@ def ask_at_keyboard(question: str, answers: list[str]) -> str:
                 return a
 
 
+def approve_at_keyboard(approval) -> str | None:
+    """A connection's server asks the person to approve one call (D181). The choices are the
+    server's own; there is no default, and pressing Enter alone chooses nothing (refused)."""
+    out = Style(sys.stdout)
+    print()
+    print(out.yellow(f"{approval.connection} asks you to approve {approval.tool}"))
+    if approval.message:
+        print("  " + approval.message)
+    if approval.arguments:
+        from .connections import asked_lines
+        print("  The team asked for:")
+        for line in asked_lines(approval.arguments):
+            print("    " + line)
+    for number, choice in enumerate(approval.choices, 1):
+        print(f"  {number}. {choice}")
+    print("  Enter alone: choose nothing, and the call is refused")
+    while True:
+        reply = input("Your choice (a number): ").strip()
+        if not reply:
+            return None
+        if reply.isdigit() and 1 <= int(reply) <= len(approval.choices):
+            return approval.choices[int(reply) - 1]
+
+
 def cmd_run(args) -> int:
     from .run import EXIT, Options, run_team
     out = Style(sys.stdout)
@@ -156,6 +190,7 @@ def cmd_run(args) -> int:
     options = Options(message=args.message, file=args.file, task_file=args.task_file, inputs=args.input,
                       runs_dir=args.runs_dir, verbose=args.verbose, quiet=args.quiet,
                       ask=ask_at_keyboard if interactive else None, rehearse=args.rehearse,
+                      approve=approve_at_keyboard if interactive else None,
                       max_cost=args.max_cost, max_cost_from="--max-cost" if args.max_cost is not None else None)
     try:
         outcome = run_team(_named(args.team, "teams"), options)
@@ -219,12 +254,15 @@ def cmd_show(args) -> int:
         print_problems(report, out)
         print(f"{_summary(report)} · " + out.red("fix these first; `show` reads a team that validates"))
         return 1
+    _say_followed(report, out)  # never followed silently (review 2026-12-04, TB27)
     print(text)
     return 0
 
 
 def cmd_gather(args) -> int:
-    from .gather import envs, outside_links, replace
+    """D94, D183 (5), (9), (11): each link is asked about, showing where it really leads;
+    Enter means no. `--yes` answers yes to each, and still prints each."""
+    from .gather import envs, in_workspace, keys_in, outside_links, refusal, replace
     out = Style(sys.stdout)
     folder = _named(args.team, "teams")
     if not (folder / "team.yaml").is_file():
@@ -239,26 +277,52 @@ def cmd_gather(args) -> int:
         return 0
     print(f"{top.name} · {len(links)} link{'s' if len(links) != 1 else ''} point{'s' if len(links) == 1 else ''} "
           "outside the package:")
-    for link, target in links:
-        print(f"  {link.relative_to(top.parent)}  →  {target}")
-    if not args.yes:
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            print(out.dim("nothing changed; run with --yes to replace them with copies"))
-            return 1
-        if ask_at_keyboard("Replace each with a real copy, here in the package?", ["Yes", "No"]) != "Yes":
-            print(out.dim("nothing changed"))
-            return 1
     gone = [link for link, target in links if not target.exists()]
     if gone:  # before any is replaced: stopping part-way left some links copied and some not
+        for link, target in links:
+            print(f"  {link.relative_to(top.parent)}  →  {target}")
         for link in gone:
             print(out.red(f"✗ {link.relative_to(top.parent)} leads to something that is not there"),
                   file=sys.stderr)
         print(out.dim("nothing changed; remove or fix those links, then run gather again"))
         return 1
+    asking = not args.yes and sys.stdin.isatty() and sys.stdout.isatty()
+    copied, left = [], 0
     for link, target in links:
-        replace(link, target)
-        print(f"{out.green('✓')} {link.relative_to(top.parent)} is now a copy")
-    return 0
+        shown = link.relative_to(top.parent)
+        note = "" if in_workspace(target) else out.yellow("  (outside your teamrunner workspace)")
+        print(f"  {shown}  →  {target}{note}")
+        why = refusal(link, target)
+        if why:
+            print(f"    {out.red('✗')} not gathered: {why}")
+            left += 1
+            continue
+        if args.yes:
+            answer = True
+        elif not asking:
+            left += 1
+            continue
+        else:
+            try:
+                answer = input("    Copy it into the package? [y/N] ").strip().lower() in ("y", "yes")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                print(out.dim("stopped; the links not yet answered are left as they are"))
+                left += len(links) - links.index((link, target))
+                break
+        if not answer:
+            print(out.dim("    left as a link"))
+            left += 1
+            continue
+        copied += replace(link, target)
+        print(f"    {out.green('✓')} {shown} is now a copy")
+    if not args.yes and not asking:
+        print(out.dim("nothing changed; run at a terminal to be asked about each, or with --yes"))
+        return 1
+    for path, line in keys_in(copied):  # D183 (9): right after copying
+        print(out.red(f"✗ {path.relative_to(top.parent)}:{line} looks like it holds a key; "
+                      "remove it before you hand the package over"))
+    return 0 if not left else 1
 
 
 def _describe(args, out) -> int:
@@ -304,7 +368,7 @@ def _describe(args, out) -> int:
         from .keys import hide
         print(out.red(f"✗ {hide(str(e), list(keys.values.values()))}"), file=sys.stderr)
         return 1
-    cost = f"cost unknown: {model} has no list price; add it to ~/.teamrunner/prices.yaml to count it" \
+    cost = f"cost unknown: {model} has no list price; add it under `price_overrides:` in ~/.teamrunner/settings.yaml to count it" \
         if result.cost_usd is None else f"${result.cost_usd:.4f}"
     tries = f"{result.rounds} tr{'y' if result.rounds == 1 else 'ies'}"
     if not result.ok:
@@ -391,6 +455,7 @@ def cmd_explain(args) -> int:
         print_problems(report, out)
         print(f"{_summary(report)} · " + out.red("fix these first; `explain` reads a team that validates"))
         return 1
+    _say_followed(report, out)
     if args.save and not args.diagram:  # silently ignored before (C10)
         print(out.red("✗ `--save` keeps the `--diagram` page; add `--diagram`"), file=sys.stderr)
         return 1
@@ -435,6 +500,124 @@ def cmd_skill(args) -> int:
             failed = True
             print(f"{out.yellow('!')} AGENTS.md: {e}")
     return 1 if failed else 0
+
+
+def cmd_connect(args) -> int:
+    """`teamrunner connect [name]` (D171, D178): list this computer's connections, or add
+    one and sign in. Google asks for the person's own client once, then opens its sign-in."""
+    from .connections import (KNOWN, ConnectionProblem, add_connection, connections_file,
+                              read_connections, remove_connection, signed_in)
+    out = Style(sys.stdout)
+    if not args.name and (args.remove or args.url or args.key):
+        print(f"{out.yellow('!')} name the connection, such as `teamrunner connect gmail --remove`")
+        return 1  # review 2026-12-04, TB30
+    if args.key and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.key):
+        print(f"{out.yellow('!')} --key takes the name of a key in ~/.teamrunner/.env, such as NOTES_API_KEY, "
+              "never the key itself; put the key in that file")
+        return 1  # review 2026-12-04, TS9: a pasted key was saved in settings.yaml and written into runs
+    if args.key and not args.remove:
+        from .keys import find_keys
+        if not find_keys([args.key], None, None).values.get(args.key):
+            # A key of letters and digits passes the test above; only a name found in .env or
+            # the shell is a name, and an unknown one is not repeated (review of the fixes, PS3).
+            print(f"{out.yellow('!')} --key takes the name of a key already in ~/.teamrunner/.env "
+                  "(or the shell), and no key by that name was found. Put the key in that file as "
+                  "NAME=value first, then give --key NAME; never the key itself")
+            return 1
+    try:
+        found = read_connections(removing=bool(args.remove))
+        if args.remove:
+            if args.name not in found:
+                print(f"{out.yellow('!')} `{args.name}` is not connected")
+                return 1
+            forgot = remove_connection(args.name)
+            print(f"{out.green('✓')} {args.name} removed from {connections_file()}")
+            if forgot:
+                print(f"{out.green('✓')} no connection uses Google any more, so your Google client and "
+                      "sign-in were deleted from this computer")
+            return 0
+        if not args.name:
+            for name, c in found.items():
+                if signed_in(c):
+                    print(f"{out.green('✓')} {name}: {c.title} · {c.url}")
+                else:  # a failed sign-in looked connected (review 2026-12-04, TB8)
+                    print(f"{out.yellow('!')} {name}: {c.title}, connected, not signed in · "
+                          f"`teamrunner connect {name}` signs in")
+            for name, k in KNOWN.items():
+                if name not in found:
+                    print(f"  {name}: {k['title']}, not connected · `teamrunner connect {name}`")
+            return 0
+        if args.name not in KNOWN and not args.url:
+            print(f"{out.yellow('!')} TeamRunner does not know `{args.name}`; give its address with --url")
+            return 1
+        connection = add_connection(args.name, args.url, "google" if args.name in KNOWN and
+                                    KNOWN[args.name]["sign_in"] == "google" else "none", args.key)
+        print(f"{out.green('✓')} {args.name} added: {connection.title}, at its server's address "
+              f"{connection.url} (for TeamRunner; not a page to open)")
+        if connection.sign_in == "google" and signed_in(connection):
+            print(f"{out.green('✓')} already signed in to Google with what {args.name} needs")
+        elif connection.sign_in == "google":
+            _google_sign_in(out)
+        return _try(connection, out)
+    except ConnectionProblem as e:
+        print(f"{out.yellow('!')} {e}")
+        return 1
+
+
+def _try(connection, out) -> int:
+    """D181: connect ends by trying the reads the examples make, so Google asks now, about a
+    real read, and the answer, once or always, means something. Only counts are shown."""
+    import asyncio
+    from .connections import TRIALS, approver, try_connection
+    trial = TRIALS.get(connection.name)
+    if not trial:
+        return 0
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(f"  Not tried: nobody at the keyboard to answer Google. `teamrunner connect {connection.name}` "
+              "again in a terminal tries it.")
+        return 0
+    print(f"\nTrying it: TeamRunner will {', then '.join(what for _, _, what in trial)}.")
+    print("Google may ask you to approve each. Nothing found is shown or kept; only whether it worked.")
+    steps = asyncio.run(try_connection(connection, approver(approve_at_keyboard)))
+    for step in steps:
+        mark = out.green("✓") if step["ok"] else out.yellow("!")
+        chose = [a["chosen"] or "nothing" for a in step.get("approvals", [])]
+        print(f"{mark} {step['tool']}: {step['said']}" + (f" (you chose: {', '.join(chose)})" if chose else ""))
+    if all(step["ok"] for step in steps):
+        print(f"{out.green('✓')} {connection.title} works. Teams that read it will ask again only where you "
+              "did not choose \"always\".")
+        return 0
+    print(f"{out.yellow('!')} {connection.title} is connected, but the trial did not get through. "
+          "Teams that read it will meet the same answer.")
+    return 0
+
+
+def _google_sign_in(out) -> None:
+    import getpass
+    from .connections import (GOOGLE_SETUP, ConnectionProblem, google_sign_in, save_google_client,
+                              sign_in_by_browser)
+    if not sys.stdin.isatty():  # review 2026-12-04, TB8: no terminal was a crash
+        raise ConnectionProblem("Google's sign-in needs you at the keyboard: run `teamrunner connect` "
+                                "in a terminal, or use Connections in the page")
+    if not google_sign_in().get("client_id"):
+        print("\nGoogle needs your own sign-in client, made once (about 5 minutes):\n"
+              f"  1. Open {GOOGLE_SETUP}\n"
+              "  2. Create a new project; keep the type Desktop app, with \"Use this client for an\n"
+              "     AI-powered agent\" ticked; read and accept Google's User Data Policy.\n"
+              "  3. Copy the Client ID and Client Secret it shows, and paste them here.\n")
+        try:
+            save_google_client(input("Client ID: "), getpass.getpass("Client secret (hidden): "))
+        except EOFError:
+            print()
+            raise ConnectionProblem("no client was given, so Google's sign-in did not start") from None
+
+    def show(url):  # review 2026-12-04, TB7: the address, to copy when no browser opens
+        if url is None:
+            print(out.yellow("! No browser opened. Open the address above in one."))
+        else:
+            print(f"Opening Google's sign-in in your browser. If it does not open, go to:\n  {url}")
+    granted = sign_in_by_browser(show=show)
+    print(f"{out.green('✓')} signed in to Google: " + ", ".join(g.rsplit("/", 1)[-1] for g in granted))
 
 
 def cmd_update(args) -> int:
@@ -515,10 +698,74 @@ def cmd_experiment(args) -> int:
         return 1
 
 
+def _packages(root: Path) -> list[Path]:
+    """The top folder of every package under `root`; hidden folders and runs/ are not looked in."""
+    from .links import is_link
+    tops = []
+    for folder, dirs, names in os.walk(root, followlinks=False):
+        here = Path(folder)
+        if "team.yaml" in names and not (here.parent / "team.yaml").is_file():
+            tops.append(here)
+            dirs[:] = []
+            continue
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "runs" and not is_link(here / d))
+    return tops
+
+
+def _ui_follow_links(root: Path):
+    """`teamrunner ui --follow-links` (D183 (3), (10)): every link in the opened folder that
+    leaves its package, listed before the page opens, and a pause for Enter; the page follows
+    only these. None to stop."""
+    from .links import Follow, check, workspace_limit
+    out = Style(sys.stdout)
+    limit, why = workspace_limit()
+    if limit is None:
+        print(out.red(f"✗ {why}"), file=sys.stderr)
+        print(out.dim("  set your workspace with `teamrunner ui <folder> --remember`"), file=sys.stderr)
+        return None
+    followed, refused = [], []
+    # Every package in the workspace, not only the opened folder: an experiment opened on its own
+    # runs a team that lives elsewhere in the workspace (D183 (3); review 2026-12-04, TB28).
+    opened = Path(root).expanduser().resolve()
+    tops = _packages(limit) + [t for t in _packages(opened) if not t.is_relative_to(limit)]
+    for top in tops:
+        found = check(top, Follow())
+        followed += found.followed
+        refused += found.refused
+    if followed:
+        print(out.yellow(f"! these links leave their package and will be followed (--follow-links):"))
+        for link, target in followed:
+            print(f"  {link}  →  {target}")
+    else:
+        print("No link leaves its package for --follow-links to follow.")
+    if refused:
+        print(out.dim("not followed, even with --follow-links:"))
+        for r in refused:
+            print(out.dim(f"  {r.link}  →  {r.target}: {r.why.removeprefix('not followed, even with --follow-links: ')}"))
+    print(out.dim("Links made after the page opens are not followed until TeamRunner is started again."))
+    if sys.stdin.isatty():
+        try:
+            input("Press Enter to open the page, or Ctrl-C to stop. ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+    return Follow(only=frozenset(link for link, _ in followed))
+
+
 def cmd_ui(args) -> int:
     """A named folder is opened once; with none, the workspace is opened from anywhere (D143, D144)."""
     from . import workspace
-    from .ui.server import serve
+    from .links import following
+    from .ui.server import serve as open_page
+
+    def serve(folder) -> int:
+        if not getattr(args, "follow_links", False):
+            return open_page(folder)
+        follow = _ui_follow_links(folder)
+        if follow is None:
+            return 1
+        with following(follow):
+            return open_page(folder)
     change = "`teamrunner ui <folder> --remember` chooses another"
     if args.folder is not None:
         folder = Path(args.folder).expanduser()
@@ -594,6 +841,10 @@ def _new_place(name: str, kind: str = "teams") -> Path | None:
     return root / kind / name
 
 
+FOLLOW_HELP = ("follow links that leave the package, but only into your teamrunner workspace, never into a "
+               "runs/ folder or to a .env file; each is printed as a warning")
+
+
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):  # Windows sends piped output in its old code page, without ✓ or ≈
         if hasattr(stream, "reconfigure") and (stream.encoding or "").lower().replace("-", "") != "utf8":
@@ -615,6 +866,9 @@ def main(argv=None) -> int:
                     help="another folder to open, this once (default: your teamrunner workspace)")
     ui.add_argument("--remember", action="store_true",
                     help="make the named folder your teamrunner workspace from now on")
+    ui.add_argument("--follow-links", action="store_true",
+                    help="follow links that leave their package, only into your teamrunner workspace: "
+                    "they are listed before the page opens, and the page follows only those")
     ui.set_defaults(func=cmd_ui)
 
     v = commands.add_parser("validate", help="check a team's files, keys and models before running it")
@@ -626,6 +880,7 @@ def main(argv=None) -> int:
     v.add_argument("--online", action="store_true", help=argparse.SUPPRESS)  # the default since D140
     v.add_argument("--json", action="store_true",
                    help="every problem as JSON, with its file, line, value and fix (for assistants)")
+    v.add_argument("--follow-links", action="store_true", help=FOLLOW_HELP)
     v.set_defaults(func=cmd_validate)
 
     r = commands.add_parser("run", help="run a team")
@@ -647,6 +902,7 @@ def main(argv=None) -> int:
                        help="everything said in full, tokens, models, decisions and retries")
     shown.add_argument("-q", "--quiet", action="store_true",
                        help="print nothing; the exit code says what happened")
+    r.add_argument("--follow-links", action="store_true", help=FOLLOW_HELP)
     r.set_defaults(func=cmd_run)
 
     rs = commands.add_parser("runs", help="list a package's runs, or replay one",
@@ -663,11 +919,13 @@ def main(argv=None) -> int:
 
     sh = commands.add_parser("show", help="one member exactly as it will run, and where each value comes from")
     sh.add_argument("member", help="its file (judge.md, debate/judge.md) or its name in this folder")
+    sh.add_argument("--follow-links", action="store_true", help=FOLLOW_HELP)
     sh.set_defaults(func=cmd_show)
 
     g = commands.add_parser("gather", help="replace links that point outside the package with real copies")
     g.add_argument("team", nargs="?", default=".", help="any team folder in the package (default: this folder)")
-    g.add_argument("--yes", "-y", action="store_true", help="replace them without asking")
+    g.add_argument("--yes", "-y", action="store_true",
+                   help="answer yes for every link, without asking; each is still printed")
     g.set_defaults(func=cmd_gather)
 
     n = commands.add_parser("new", help="make a new team folder, empty or copied from another team; "
@@ -698,6 +956,7 @@ def main(argv=None) -> int:
     shape.add_argument("--diagram", action="store_true", help="draw the flow on a page and open it in the browser")
     shape.add_argument("--text", action="store_true", help="print the flow as Mermaid, to paste into GitHub or Notion")
     x.add_argument("--save", action="store_true", help="with --diagram: keep the page in the team folder")
+    x.add_argument("--follow-links", action="store_true", help=FOLLOW_HELP)
     x.set_defaults(func=cmd_explain)
 
     e = commands.add_parser("experiment", help="run versions of a team side by side, many times each",
@@ -729,7 +988,16 @@ def main(argv=None) -> int:
                          help="when the study has changed: start it from round 1; earlier runs are kept, not counted")
     changed.add_argument("--keep-unchanged", action="store_true",
                          help="when the study has changed: keep the runs of conditions that did not change")
+    e.add_argument("--follow-links", action="store_true", help=FOLLOW_HELP)
     e.set_defaults(func=cmd_experiment)
+
+    cn = commands.add_parser("connect", help="connect Gmail, Google Calendar or another MCP server on this "
+                             "computer, and sign in; with no name, list what is connected")
+    cn.add_argument("name", nargs="?", help="the connection's name, such as gmail or gcal")
+    cn.add_argument("--url", help="the server's https:// address, for a server TeamRunner does not know")
+    cn.add_argument("--key", help="the name of a key in ~/.teamrunner/.env the server takes as a bearer token")
+    cn.add_argument("--remove", action="store_true", help="remove this connection from this computer")
+    cn.set_defaults(func=cmd_connect)
 
     rp = commands.add_parser("report", help="report a problem: opens a bug report in your browser, filled in "
                              "with the last crash; nothing is posted until you press Submit")
@@ -747,8 +1015,11 @@ def main(argv=None) -> int:
     refused = version_check.check(quiet=getattr(args, "quiet", False))
     if refused is not None:
         return refused
+    from .links import Follow, following
+    # --follow-links (D183 (2)): typing the flag is the consent. `ui` decides its own (D183 (3)).
+    follow = Follow() if getattr(args, "follow_links", False) and args.func is not cmd_ui else None
     try:
-        with _stopped_like_ctrl_c():
+        with _stopped_like_ctrl_c(), following(follow):
             return args.func(args)
     except NotFound as e:
         print(Style(sys.stderr).red(f"✗ {e}"), file=sys.stderr)

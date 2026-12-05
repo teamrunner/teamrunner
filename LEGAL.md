@@ -97,7 +97,8 @@ request carries two headers: the TeamRunner version, Python version and platform
 file, path, key, username or command. The server logs the time, those versions,
 the platform and the install id, to count active installs and the versions in
 use; it does not log the IP address. The install id is not derived from the
-machine, user or network, and deleting the file makes a new one.
+machine, user or network, and deleting the file makes a new one. If the shell
+sets TEAMRUNNER_INSTALL_ID to an id of the same form, that id is sent instead.
 TEAMRUNNER_NO_VERSION_CHECK=1 hides the update reminder but not the request,
 because the client must still learn whether its version may run.
 
@@ -122,6 +123,14 @@ that are too old.
 That does not mean it makes no network requests: model APIs, the demo gateway,
 web tools, provider model-list checks, runtime/package downloads, diagram
 assets, and configured integrations can contact their respective services.
+
+A connection (an MCP server you connect on your computer, such as Google's
+Gmail or Google Calendar server) is reached directly from your computer, with
+your own sign-in, under that service's terms. What a toolkeeper reads through it,
+such as an email, is kept in the run folder and is sent to the model provider of
+the member who asked for it, like any other tool result. Sign-ins are kept on your
+computer, in ~/.teamrunner/sign-ins/; neither they nor anything read through a
+connection is sent to the publisher.
 
 Local run folders can retain prompts, supplied files, outputs, retrieved
 content, and other sensitive information. Review and redact records before

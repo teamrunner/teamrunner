@@ -47,6 +47,10 @@ def _shown(value) -> str:
     return text if len(text) <= 60 else text[:57] + "..."
 
 
+_TYPE_WORDS = {"string": "text", "integer": "a whole number", "number": "a number",
+               "boolean": "`true` or `false`", "array": "a list", "object": "settings in braces"}
+
+
 def _setting(path) -> str:
     return ".".join(str(p) for p in path)
 
@@ -70,6 +74,12 @@ def check_schema(doc: Doc, schema: str, problems, only: set[str] | None = None) 
             problems.error(doc.path, f"`{err.instance}` under `{_setting(path)}` should be "
                            f"{expect or 'one word'}",
                            line=doc.line(*path, err.instance), value=str(err.instance))
+        elif path and isinstance(path[-1], int):  # an item of a list, not `types.0` (review 2026-12-04, ND8)
+            if expect is None and err.validator == "type":
+                expect = _TYPE_WORDS.get(str(err.validator_value), "something else")
+            item = err.instance if isinstance(err.instance, str) else _shown(err.instance)
+            problems.error(doc.path, f"`{item}` in `{_setting(path[:-1])}` should be "
+                           f"{expect or err.message}", line=doc.line(*path[:-1]), value=_shown(err.instance))
         elif err.validator == "required" and not path:
             missing = err.message.split("'")[1]
             problems.error(doc.path, f"`{missing}:` is missing", line=1,

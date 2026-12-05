@@ -282,7 +282,7 @@ def test_a_link_that_leads_nowhere_is_not_a_crash(tmp_path):
     (team / "team.yaml").write_text("name: t\ndefault_model: openai/gpt-5\n", encoding="utf-8")
     (team / "a.md").write_text("---\ndescription: a\n---\nhi\n", encoding="utf-8")
     try:
-        (team / "data" / "gone.txt").symlink_to(tmp_path / "nowhere.txt")
+        (team / "data" / "gone.txt").symlink_to(team / "nowhere.txt")  # inside: one out is not followed (D183)
     except OSError:
         pytest.skip("this system does not let the test make a link")
     exp = tmp_path / "e"

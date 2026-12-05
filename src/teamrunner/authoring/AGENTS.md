@@ -28,6 +28,9 @@ subteams and parallel flow) are not implemented yet.
      back, a public-page reader toolkeeper and a Python sandbox toolkeeper
    - `reference_check` — checks a paper's references: a file as input, three
      toolkeepers, and a decision that can stop the run
+   - `connector_demo` — two members, each with one connection's tool
+     (`gmail.search_threads`, `gcal.list_events`): the smallest team that
+     uses the person's own accounts
 3. **Write the files** described below.
 4. **Run `teamrunner validate --offline --json <folder>`** and fix every error. Each
    error has a file, a line, the offending value and a suggested fix.
@@ -165,9 +168,20 @@ I search the web. Send me a query and I return the top five results.
 | `run_code` | Python → its output and errors, in a sandbox | `network: true` (off by default), `paths: [folder]` to read — the code finds it at `/package/<folder>` |
 | `read_email` | an email's id → its sender, recipients, date, subject and text, from a folder of `.eml` files in the package | `mailbox: <folder>` (`mailbox` if not written), `max_chars`, `only_input: <input>` (hands over only the email this run was given in that input) |
 | `save_draft` | an email's id and a reply → the reply saved in the run's `work/outbox/`, never sent; it answers only the email's sender | `mailbox: <folder>`, `max_chars`, `reply_only: false` (lets a draft name any address) |
+| `about_now` | nothing → today's date, the day of the week, the time and the time zone; prompts say to ask the clock, there is no `{{today}}` | `timezone: <zone>` (the computer's if not written, such as `America/Chicago`), `fixed: <date and time>` (always tells that one moment, for tests and experiments) |
 
   Every tool also understands `calls_per_turn` (5 if not written),
   `calls_per_run` and `timeout` (seconds). Any other limit is an error.
+- **A connection's tool** is written `connection.tool`, such as
+  `gmail.search_threads` or `gcal.list_events`: one tool of an MCP server
+  the person has connected on their computer (`teamrunner connect gmail`).
+  It takes the general limits and `arguments: [name, ...]`, the only
+  arguments passed on; use it on any tool that writes, so a draft cannot
+  gain a `bcc` (`gmail.create_draft: {arguments: [to, subject, body,
+  replyToMessageId]}`). Never name a tool that sends, replies, forwards or
+  deletes. Gmail's tools: `search_threads`, `get_thread`, `list_drafts`,
+  `create_draft`; Calendar's read tools: `list_events`, `get_event`,
+  `search_events`.
 - **Members use a toolkeeper during their own turn,** as often as their
   limits allow, if they choose to. Say in a member's instructions when it
   should ask ("verify claims by searching the web — ask the web toolkeeper").
@@ -231,7 +245,7 @@ against_turn = against -> fact_checker
 ### Models
 
 - `model: provider/name` — `openai/gpt-6-luna`, `anthropic/claude-sonnet-5-5`,
-  `gemini/gemini-2.5-pro`, `ollama/gpt-oss:20b` (a local model; smaller ones often
+  `gemini/gemini-pro-latest`, `ollama/gpt-oss:20b` (a local model; smaller ones often
   fail at typed answers and at asking toolkeepers).
 - Or a profile: `model: careful.yaml`, a file in `models/` at the top of the
   package holding a model and its settings:
@@ -251,7 +265,7 @@ params:
   the whole team through `default_model:` in `team.yaml`, and say which. Add
   backups only when the person asks for them.
 
-## Not in 0.1
+## Not yet in TeamRunner
 
 Do not write these; `validate` rejects them as arriving in a later version:
 a team inside a team (a subfolder with `team.yaml`), `manager.md`, a rules
@@ -259,4 +273,4 @@ chair (`kind: rules`), `whiteboard.yaml` or `{{whiteboard.…}}`, `reads:` /
 `writes:`, parallel steps `[a, b]`, loops that leave on a condition
 (`name(deal is agreed, *12)`), `kind: human`, `kind: announcer`, custom
 tools or a `tools/` folder. If the job needs one, build the closest thing
-0.1 allows and tell the person what is missing.
+TeamRunner allows and tell the person what is missing.

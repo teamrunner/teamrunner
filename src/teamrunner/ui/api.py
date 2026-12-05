@@ -177,12 +177,21 @@ def guard_team(root: Path, folder: Path):
     top = find_top(folder)
     if not top.is_relative_to(root):
         raise OutsideRoot("Open the package's top folder to validate this team.")
+    from .. import links
+    following = links.current() is not None
     for directory, dirs, names in os.walk(top, followlinks=False):
         dirs[:] = [n for n in dirs if not n.startswith(".") and n != "runs"]
         for name in dirs + [n for n in names if not n.startswith(".")]:
             path = Path(directory) / name
             if path.is_symlink():
-                inside(root, path.relative_to(root).as_posix())
+                shown = path.relative_to(root).as_posix()
+                if not links.within(links.real(path), links.real(top)):
+                    if following:  # validate follows what `ui --follow-links` listed, and says why not (TB12)
+                        continue
+                    raise OutsideRoot(f"{shown} is a link that leaves the package. TeamRunner does not follow it "
+                                      "here unless the page was started with `teamrunner ui --follow-links`; "
+                                      "or run `teamrunner gather` to copy it in.")
+                inside(root, shown)
                 if path.is_dir():
                     raise OutsideRoot("Folder links cannot be validated here. Use a package with ordinary folders.")
 
@@ -598,3 +607,86 @@ def set_key(name: str, value: str) -> dict:
         raise ValueError("Enter a key with no spaces or line breaks.")
     save_key(key_file(), name, value)
     return {"ok": True, "name": name}
+
+
+# --- Connections (D171, D178): the panel beside API keys --------------------------------
+
+def connection_status() -> dict:
+    from ..connections import status
+    return status()
+
+
+def set_diagrams(direction: str) -> dict:
+    """Which way flow diagrams are drawn, kept in settings.yaml (D182) for the CLI too."""
+    from ..settings import diagram_direction, set_diagram_direction
+    set_diagram_direction(direction)
+    return {"diagrams": diagram_direction()}
+
+
+def connect(name: str, url: str | None = None) -> dict:
+    """Add a connection TeamRunner knows (gmail, gcal), or another server by its address."""
+    from ..connections import KNOWN, add_connection
+    if not isinstance(name, str) or (name not in KNOWN and not url):
+        raise ValueError("Choose Gmail or Google Calendar, or give another server's https:// address.")
+    if isinstance(url, str) and url.strip() and "://" not in url:
+        url = "https://" + url.strip()  # typed as the field's example shows it (review 2026-12-04, TB25)
+    add_connection(name, url or None, None if name in KNOWN else "none")
+    return connection_status()
+
+
+def disconnect(name: str) -> dict:
+    from ..connections import read_connections, remove_connection
+    if name not in read_connections():
+        raise ValueError(f"{name} is not connected.")
+    remove_connection(name)
+    return connection_status()
+
+
+def save_google_client(client_id: str, secret: str) -> dict:
+    from ..connections import save_google_client as save
+    if not isinstance(client_id, str) or not isinstance(secret, str):
+        raise ValueError("Paste the client ID and the client secret Google showed.")
+    save(client_id, secret)
+    return connection_status()
+
+
+def begin_google_sign_in() -> dict:
+    """Start Google's sign-in; the page opens the address it gets back in a new tab."""
+    from ..connections import begin_sign_in
+    url, _ = begin_sign_in()
+    return {"url": url}
+
+
+def cancel_google_sign_in() -> dict:
+    """Stop waiting for Google's answer: the panel is usable again at once (review TB6)."""
+    from ..connections import cancel_sign_in
+    cancel_sign_in()
+    return connection_status()
+
+
+def forget_google() -> dict:
+    """Sign out of Google on this computer: the kept client and sign-in are deleted."""
+    from ..connections import _ACCESS, SIGN_IN, cancel_sign_in, google_file
+    cancel_sign_in()  # a sign-in still waiting would find its client gone (review of the fixes, PB3)
+    google_file().unlink(missing_ok=True)
+    _ACCESS.pop("google", None)
+    SIGN_IN.clear()
+    SIGN_IN["state"] = "idle"
+    return connection_status()
+
+
+def try_connection(name: str) -> dict:
+    """D181: the trial reads `connect` ends with; Google's questions show in the panel."""
+    from ..connections import begin_trial
+    if not isinstance(name, str):
+        raise ValueError("Choose a connection to try.")
+    begin_trial(name)
+    return connection_status()
+
+
+def answer_trial(approval: str, choice) -> dict:
+    from ..connections import answer_trial as answer
+    if not isinstance(approval, str) or not (choice is None or isinstance(choice, str)):
+        raise ValueError("Choose one of the choices shown.")
+    answer(approval, choice)
+    return connection_status()

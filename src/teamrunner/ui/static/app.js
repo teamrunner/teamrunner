@@ -79,6 +79,9 @@ function lostServer() {
   const closes = button => Boolean(button.closest("dialog")) && (/cancel|close/.test(button.id) || button.closest("form")?.method === "dialog");
   for (const button of document.querySelectorAll("button")) if (!byId("server-lost").contains(button) && !byId("crash-bar").contains(button) && !closes(button)) button.disabled = true;
   byId("copy-unsaved").hidden = !current;
+  // The approval question has no Close: with TeamRunner gone nobody can answer it, and it would
+  // keep "Copy the editor's text" out of reach (review 2026-12-04, TB15).
+  if (byId("approval-dialog").open) byId("approval-dialog").close();
 }
 // One request that fails is not yet TeamRunner having stopped: a request it refuses for its
 // size, for one, reaches the browser as a failed fetch. So the page asks once more, with
@@ -321,6 +324,7 @@ async function inspect() {
 let flowRequest = 0;
 async function showFlow() {
   const team = context || (info?.team ? "." : ""), request = ++flowRequest;
+  delete byId("flow-diagram").dataset.source;  // the direction switch must not redraw the last team's (TB22)
   byId("flow-team").textContent = team ? (team === "." ? info.name : team.split("/").pop()) : "—";
   byId("flow-command").textContent = `teamrunner explain ${JSON.stringify(team || "<team>")} --diagram`;
   if (!team) { byId("flow-diagram").replaceChildren(); byId("flow-text").hidden = true; byId("flow-notice").textContent = "Choose a team in the sidebar to see its flow."; return; }
@@ -503,7 +507,8 @@ async function loadFiles(path, list) {
 async function refresh() {
   byId("refresh").disabled = true;
   try {
-    info = await api("/api/info"); document.title = `${info.name} · TeamRunner`;
+    info = await api("/api/info"); document.title = `${info.name} · TeamRunner`; diagramWay = info.diagrams || "down";
+    for (const b of document.querySelectorAll(".way-toggle button")) b.setAttribute("aria-pressed", String(b.dataset.way === diagramWay));
     showRoot(); byId("folder-path").textContent = info.folder; byId("tree-root").title = info.folder; updateState();
     if (!info.team) { byId("welcome-title").textContent = "A place for your teams."; byId("welcome-text").textContent = "Choose + Team to start empty, copy a shipped example, or describe the team and have a model write it. Your files stay in this folder."; }
     await loadTree(); byId("tree-status").textContent = "";
@@ -639,11 +644,15 @@ async function openDescribe(name) {
   byId("describe-dialog").showModal();
   const [models, state] = await Promise.all([api("/api/describe-models"), api("/api/describe-status")]);
   byId("describe-model").replaceChildren(...models.models.map(model => { const option = document.createElement("option"); option.value = option.textContent = model; return option; }));
-  if (!models.models.length) { byId("describe-error").textContent = "No model key is set. Add an OpenAI, Anthropic or Gemini key with Keys first."; byId("describe-submit").disabled = true; }
+  // No key: say so first, instead of a form ending in an empty model list
+  const keyless = !models.models.length;
+  byId("describe-nokey").hidden = !keyless; byId("describe-fields").hidden = keyless; byId("describe-submit").hidden = keyless;
   if (state.state === "writing") { describeShow(state); describeWatch(); }
+  else if (keyless) byId("describe-keys").focus();
   else byId("describe-text").focus();
 }
 byId("describe-load").addEventListener("click", () => byId("describe-file").click());
+byId("describe-keys").addEventListener("click", () => { byId("describe-dialog").close(); byId("keys").click(); });
 byId("describe-file").addEventListener("change", async () => {
   const file = byId("describe-file").files[0]; byId("describe-file").value = "";
   if (!file) return;
@@ -805,6 +814,155 @@ byId("keys").addEventListener("click", async () => {
       await api("/api/key", {name, value}); onlineCheck = null; showChecks(); notice(`${name} saved. Press Validate to check it.`);
     }, [...new Set([...status.keys.map(key => key.name), ...status.allowed])].map(name => ({value:name,label:name})), true);
   } catch (error) { notice(error.message); }
+});
+// Connections (D171, D178): beside API keys, never inside it. The same code as `teamrunner connect`.
+let connectionsPoll = null, signInFailureShown = null, signInShortShown = null;
+// What a sign-in ended with stays on the panel through its own refreshes, until the person's
+// next action (found in a browser check, 2026-12-04: the panel's polling wiped it within a second).
+let signInNote = "";
+const connectionsError = message => { byId("connections-error").textContent = message || signInNote || ""; };
+async function showConnections() {
+  const s = await api("/api/connections");
+  connectionsError(s.problem);
+  byId("google-forget").hidden = !s.google.client;
+  byId("google-setup-link").href = s.google.setup;
+  const waiting = s.sign_in.state === "waiting";
+  const trying = ["running", "asking"].includes(s.trial.state);
+  showTrial(s);
+  // While Google's sign-in waits: its address, to open again, and a way out (review 2026-12-04, TB6).
+  // Built again only when it changes: the poll every 1.5 s took the keyboard off Cancel (review of the fixes).
+  const status = byId("connections-status"), shown = waiting ? `waiting ${s.sign_in.url || ""}` : "";
+  if (status.dataset.shown !== shown) { status.dataset.shown = shown; status.replaceChildren(); }
+  if (waiting && !status.childNodes.length) {
+    status.append("Waiting for you to finish signing in to Google in the other tab. ");
+    if (s.sign_in.url) status.append(Object.assign(document.createElement("a"), {href: s.sign_in.url, target: "_blank", rel: "noopener", textContent: "Open Google's sign-in again"}), " · ");
+    const stop = Object.assign(document.createElement("button"), {type: "button", textContent: "Cancel"});
+    stop.addEventListener("click", () => connectionAction(async () => { tryAfterSignIn = null; await api("/api/google-sign-in-cancel", {}); await showConnections(); }));
+    status.append(stop);
+  }
+  // A failed sign-in is said once, not again after later actions that worked (TB24).
+  if (s.sign_in.state === "failed" && s.sign_in.number !== signInFailureShown) {
+    signInFailureShown = s.sign_in.number; signInNote = s.sign_in.error; connectionsError(); tryAfterSignIn = null; }
+  // Signed in, but Google's screen let a permission be unticked (TB9).
+  const short = s.sign_in.state === "signed_in" && s.connections.filter(c => c.connected && c.sign_in === "google" && !c.signed_in);
+  if (short && short.length && s.sign_in.number !== signInShortShown) {
+    signInShortShown = s.sign_in.number;
+    signInNote = `Google did not give TeamRunner every permission ${short.map(c => c.title).join(" and ")} needs. Sign in again, and leave every box Google shows ticked.`;
+    connectionsError(); }
+  if (tryAfterSignIn && s.sign_in.state === "signed_in" && s.connections.find(c => c.name === tryAfterSignIn)?.signed_in) {
+    const name = tryAfterSignIn; tryAfterSignIn = null; setTimeout(() => connectionAction(() => startTrial(name), true)); }
+  byId("connection-list").replaceChildren(...s.connections.map(c => {
+    const li = document.createElement("li");
+    const title = Object.assign(document.createElement("span"), {className: "title", textContent: c.title});
+    const state = document.createElement("span");
+    const on = c.connected && c.signed_in;
+    state.className = "state" + (on ? " on" : "");
+    state.textContent = !c.connected ? "not connected" : on ? (c.sign_in === "google" ? "✓ connected, signed in" : "✓ connected")
+      : "connected, needs a Google sign-in";
+    const head = document.createElement("span"); head.append(title, " ", state);
+    const about = Object.assign(document.createElement("span"), {className: "about", textContent: c.about});
+    const actions = document.createElement("span"); actions.className = "actions";
+    const button = (label, act) => { const b = Object.assign(document.createElement("button"), {type: "button", textContent: label}); b.disabled = waiting && label !== "Disconnect"; b.addEventListener("click", act); actions.append(b); };
+    if (!c.connected) button("Connect", () => connectionAction(async () => { await api("/api/connect", {name: c.name}); await afterConnect(c); }));
+    else {
+      if (!c.signed_in && c.sign_in === "google") button(s.google.client ? "Sign in" : "Set up Google", () => connectionAction(() => afterConnect(c)));
+      else if (s.tries.includes(c.name)) button("Try it", () => connectionAction(async () => { await api("/api/connection-try", {name: c.name}); await showConnections(); }));
+      button("Disconnect", () => connectionAction(async () => { await api("/api/disconnect", {name: c.name}); await showConnections(); }));
+    }
+    li.append(head, actions, about);
+    return li;
+  }));
+  clearTimeout(connectionsPoll);
+  if (trying) for (const b of byId("connection-list").querySelectorAll("button")) b.disabled = true;
+  if ((waiting || trying) && byId("connections-dialog").open) connectionsPoll = setTimeout(() => showConnections().catch(e => connectionsError(e.message)), 1500);
+  return s;
+}
+// D181: `connect` ends by trying the reads the examples make. Google asks here, about a real read,
+// so "once" or "always" means something. Only whether each step worked is shown, never the mail.
+let trialShown = null;
+function showTrial(s) {
+  const t = s.trial, box = byId("connection-trial");
+  box.hidden = t.state === "idle";
+  if (box.hidden) return;
+  const title = s.connections.find(c => c.name === t.name)?.title || t.name;
+  byId("trial-title").textContent = t.state === "done" ? `Tried ${title}` : `Trying ${title}…`;
+  byId("trial-about").textContent = t.state === "done"
+    ? ((t.steps || []).every(x => x.ok) ? `${title} works. Teams that read it ask again only where you did not choose "always".`
+       : `${title} is connected, but the trial did not get through. Teams that read it will meet the same answer.`)
+    : "TeamRunner reads as a team would. Nothing it finds is shown or kept; only whether it worked.";
+  byId("trial-steps").replaceChildren(...(t.steps || []).map(x => {
+    const chose = (x.approvals || []).map(a => a.chosen || "nothing");
+    return Object.assign(document.createElement("li"), {textContent: `${x.ok ? "✓" : "!"} ${x.what}: ${x.said}${chose.length ? ` (you chose: ${chose.join(", ")})` : ""}`});
+  }));
+  const asked = t.state === "asking" && t.approval;
+  byId("trial-question").hidden = !asked;
+  if (!asked || trialShown === asked.id) return;
+  trialShown = asked.id;
+  byId("trial-question-title").textContent = `${asked.connection} asks you to approve ${asked.tool}`;
+  byId("trial-question-message").textContent = asked.message || "";
+  byId("trial-choices").replaceChildren(...asked.choices.map(choice => {
+    const b = Object.assign(document.createElement("button"), {type: "button", textContent: choice});
+    b.addEventListener("click", () => answerTrial(asked.id, choice)); return b;
+  }));
+  byId("trial-question").scrollIntoView({block: "nearest"});
+}
+function answerTrial(id, choice) {
+  connectionAction(async () => { byId("trial-question").hidden = true; await api("/api/connection-try-answer", {approval: id, choice}); await showConnections(); });
+}
+byId("trial-none").addEventListener("click", () => { if (trialShown) answerTrial(trialShown, null); });
+async function connectionAction(act, automatic = false) {
+  if (!automatic) signInNote = "";
+  connectionsError("");
+  try { await act(); } catch (error) { connectionsError(error.message); }
+}
+// The connection to try once its sign-in finishes, as `teamrunner connect` does at its end.
+let tryAfterSignIn = null;
+async function startTrial(name) {
+  tryAfterSignIn = null;
+  const s = await api("/api/connections");
+  if (s.tries.includes(name) && !["running", "asking"].includes(s.trial.state)) await api("/api/connection-try", {name});
+  await showConnections();
+}
+async function afterConnect(c) {
+  const s = await showConnections();
+  if (c.sign_in !== "google" || s.connections.find(x => x.name === c.name)?.signed_in) { await startTrial(c.name); return; }
+  tryAfterSignIn = c.name;
+  if (!s.google.client) { byId("google-setup").hidden = false; byId("google-client-id").focus(); return; }
+  await googleSignIn();
+}
+async function googleSignIn() {
+  const {url} = await api("/api/google-sign-in", {});
+  window.open(url, "_blank", "noopener");
+  await showConnections();
+}
+byId("connections").addEventListener("click", async () => {
+  byId("google-setup").hidden = true; byId("other-server").hidden = true; signInNote = ""; connectionsError("");
+  byId("connections-dialog").showModal();
+  try { await showConnections(); } catch (error) { connectionsError(error.message); }
+});
+byId("connections-close").addEventListener("click", () => byId("connections-dialog").close());
+byId("connections-dialog").addEventListener("close", () => { clearTimeout(connectionsPoll); byId("google-client-secret").value = ""; });
+byId("google-setup-cancel").addEventListener("click", () => { byId("google-setup").hidden = true; byId("google-client-secret").value = ""; });
+byId("google-setup").addEventListener("submit", event => {
+  event.preventDefault();
+  connectionAction(async () => {
+    await api("/api/google-client", {client_id: byId("google-client-id").value.trim(), value: byId("google-client-secret").value.trim()});
+    byId("google-client-secret").value = ""; byId("google-setup").hidden = true;
+    await googleSignIn();
+  });
+});
+byId("google-forget").addEventListener("click", () => connectionAction(async () => {
+  if (!confirm("Delete your Google client and sign-in from this computer? Connections stay listed; you would set up Google again to use them.")) return;
+  await api("/api/google-forget", {}); await showConnections();
+}));
+byId("other-open").addEventListener("click", () => { byId("other-server").hidden = false; byId("other-name").focus(); });
+byId("other-cancel").addEventListener("click", () => { byId("other-server").hidden = true; });
+byId("other-server").addEventListener("submit", event => {
+  event.preventDefault();
+  connectionAction(async () => {
+    await api("/api/connect", {name: byId("other-name").value.trim(), url: byId("other-url").value.trim()});
+    byId("other-server").hidden = true; await showConnections();
+  });
 });
 byId("save").addEventListener("click", save);
 byId("copy-unsaved").addEventListener("click", async () => {

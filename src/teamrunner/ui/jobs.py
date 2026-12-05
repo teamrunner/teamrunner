@@ -5,6 +5,7 @@
 import base64
 from dataclasses import dataclass, field
 import hashlib
+import json
 import os
 from pathlib import Path
 import secrets
@@ -16,6 +17,7 @@ from threading import Event, Lock, Thread
 from ruamel.yaml import YAML
 
 from ..build import load_team
+from ..connections import asked_lines
 from ..inputs import InputError, resolve
 from ..run import Options, entry_path, run_team
 from . import api, runviews
@@ -50,6 +52,8 @@ class Job:
     check: dict | None = None
     crash: dict | None = None  # an error TeamRunner did not foresee: what the report button needs (D165)
     thread: Thread | None = None
+    approval: dict | None = None  # a connection's server asking the person to approve a call (D181)
+    approved: dict | None = None  # the person's answer to it: {"id", "choice"}; choice None chooses nothing
 
 
 ESTIMATE_SECONDS = 2.0  # the longest the Run dialog's estimate may work
@@ -169,6 +173,7 @@ class Jobs:
                     "name": job.name,
                     "folder": job.folder.relative_to(self.root).as_posix() if job.folder else None,
                     "speaking": job.speaking, "reason": job.reason, "check": job.check, "crash": job.crash,
+                    "approval": job.approval,
                     "done": job.done.is_set(), "command": job.command, "rehearse": job.rehearse}
 
     def _not_built(self, path):
@@ -298,6 +303,8 @@ class Jobs:
             temporary.cleanup()
             raise ValueError("Choose whether this is a rehearsal.")
         options = Options(quiet=True, rehearse=data.get("rehearse", True))
+        holder: list = []  # the job, once made: the page's dialog answers its approvals (D181)
+        options.approve = self._approver(holder)
         args = ["teamrunner", "run", str(folder)]
         try:
             mode = data.get("mode", "defaults")
@@ -327,6 +334,7 @@ class Jobs:
             if options.rehearse:
                 args.append("--rehearse")
             job = Job(secrets.token_urlsafe(16), report["team"], command(args), options.rehearse, name=team.name)
+            holder.append(job)
             with self.lock:
                 if self.closing or (self.active and not self.jobs[self.active].done.is_set()):
                     raise api.Conflict("A run is already in progress, or the local server is stopping.")
@@ -394,6 +402,44 @@ class Jobs:
             with self.lock:
                 job.speaking = None
                 job.done.set()
+
+    def _approver(self, holder: list):
+        """D181: a server's approval question waits in the job's status for the page's dialog.
+        Only the person's click answers it; stopping the run, or closing the server, chooses nothing."""
+        async def approve(approval):
+            import asyncio
+            job = holder[0]
+            asked = {"id": secrets.token_urlsafe(8), "connection": approval.connection, "tool": approval.tool,
+                     "message": approval.message, "choices": list(approval.choices),
+                     "arguments": "\n".join(asked_lines(approval.arguments)) or "nothing"}
+            with self.lock:
+                job.approval, job.approved = asked, None
+            try:
+                while True:
+                    with self.lock:
+                        if job.approved is not None and job.approved.get("id") == asked["id"]:
+                            choice = job.approved.get("choice")
+                            return choice if choice in asked["choices"] else None
+                        if job.cancel.is_set() or self.closing:
+                            return None
+                    await asyncio.sleep(0.2)
+            finally:
+                with self.lock:
+                    job.approval, job.approved = None, None
+        return approve
+
+    def answer(self, job_id, data):
+        """The person's choice in the page's approval dialog."""
+        job = self.get(job_id)
+        choice = data.get("choice")
+        with self.lock:
+            asked = job.approval
+            if asked is None or data.get("approval") != asked["id"]:
+                raise api.Conflict("That question is no longer waiting for an answer.")
+            if choice is not None and choice not in asked["choices"]:
+                raise ValueError("Choose one of the choices shown.")
+            job.approved = {"id": asked["id"], "choice": choice}
+        return self.status(job.id)
 
     def stop(self, job_id):
         job = self.get(job_id)
